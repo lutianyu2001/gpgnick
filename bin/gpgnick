@@ -1,0 +1,1913 @@
+#!/bin/sh
+# shellcheck shell=bash
+# gpgnick: nicknames and notes for GnuPG keys and subkeys, and a gpg wrapper that takes a nickname wherever gpg takes
+# a key:
+#
+#     gpg -r %backup -e notes.txt      gpg -u %work --clearsign msg.txt      gpg --edit-key %backup
+#
+# The nicknames live in one file, signed with a key you choose (its key: gpgnick key), so that only its
+# owner can have written it: $GPGNICK_FILE (default ~/.local/share/gpgnick/nicks.gpg), encrypted to that key too, or,
+# when you choose so, nicks.txt beside it, in plain text. A file not signed by its key, a plain one put in place
+# of an encrypted one included, is not used to replace %NICK until gpgnick saves it again. With no key chosen there is
+# no file, and no nickname. Its text holds a "# key: <FINGERPRINT>" line and one line a key:
+#
+#     ID,NICK,NOTE    ID: the key's fingerprint, with a trailing ! for a subkey (gpg's way of naming exactly that
+#                     subkey); NICK: letters, digits, "." "_" "-", starting with a letter or a digit, at most 64, not
+#                     "self" (fish expands %self); NOTE: free text, commas allowed. Either may be empty.
+#
+# Lines for keys this keyring does not have are kept as they are, so one file can serve several machines.
+#
+# Run as gpgnick (or as gpg --nick, gpg --nickname), it is the editor and its commands: see `gpgnick help`. Run as gpg
+# or gpg2 (a symbolic link of that name in a directory ahead of the real gpg on PATH: `gpgnick install`), it is the
+# wrapper: each argument %NICK, --option=%NICK, -r%NICK, -u%NICK or -R%NICK becomes NICK's ID, up to an argument "--";
+# a NICK no key has is left as it is. A command with no such argument goes straight to the real gpg from the POSIX sh
+# stage below, so programs that run gpg (git, pass, ...) pay only for starting sh. Everything else runs in bash 4.2 or
+# later, started with -p and without BASH_ENV, so that no startup file and no function exported from the environment
+# runs inside it.
+#
+# Environment: GPGNICK_FILE (the encrypted file; the plain one is beside it), GPGNICK_GPG (the real gpg, instead of looking on PATH), GPGNICK_BASH (the bash
+# to use, for macOS, whose /bin/bash is 3.2). NO_COLOR turns the editor's colors off.
+
+if [ "${_GPGNICK_STAGE-}" != 2 ]; then
+    # --- stage 1, POSIX sh: find the real gpg; hand a command with nothing to replace straight to it.
+
+    # _gpgnick_other FILE: whether FILE is another program than this one: not this file, and, with _gpgnick_deep=1,
+    # no copy of gpgnick either (a gpg link installed for another copy). The plain gpg path skips the second check,
+    # which costs a process, since a link to this very file is the one it meets.
+    _gpgnick_other() {
+        [ "$1" -ef "$0" ] && return 1
+        [ "${_gpgnick_deep-0}" = 1 ] || return 0
+        ! head -n 5 -- "$1" 2>/dev/null | grep -q '^# gpgnick: nicknames and notes for GnuPG keys'
+    }
+
+    # _gpgnick_find: the real gpg into _gpgnick_real: $GPGNICK_GPG, or else the first gpg (gpg2 when run as gpg2) on
+    # PATH that is another program (_gpgnick_other). Status 1 when there is none.
+    _gpgnick_find() {
+        _gpgnick_n=${0##*/}
+        case $_gpgnick_n in gpg | gpg2) ;; *) _gpgnick_n=gpg ;; esac
+        if [ -n "${GPGNICK_GPG-}" ]; then
+            _gpgnick_real=$GPGNICK_GPG
+            if ! _gpgnick_other "$_gpgnick_real"; then _gpgnick_real=''; return 1; fi
+            return 0
+        fi
+        _gpgnick_ifs=$IFS
+        IFS=:
+        set -f
+        for _gpgnick_d in $PATH; do
+            _gpgnick_real=${_gpgnick_d:-.}/$_gpgnick_n
+            if [ -f "$_gpgnick_real" ] && [ -x "$_gpgnick_real" ] && _gpgnick_other "$_gpgnick_real"; then
+                IFS=$_gpgnick_ifs
+                set +f
+                return 0
+            fi
+        done
+        IFS=$_gpgnick_ifs
+        set +f
+        _gpgnick_real=''
+        return 1
+    }
+
+    case ${0##*/} in
+        gpg | gpg2)
+            _gpgnick_need=0
+            case ${1-} in --nick | --nickname) _gpgnick_need=1 ;; esac
+            for _gpgnick_a do
+                case $_gpgnick_a in
+                    --) break ;;
+                    %?* | --*=%?* | -[ruR]%?*) _gpgnick_need=1; break ;;
+                esac
+            done
+            _gpgnick_deep=$_gpgnick_need
+            if ! _gpgnick_find; then
+                echo "[gpgnick] no gpg on PATH besides this wrapper (or GPGNICK_GPG names the wrapper)" >&2
+                exit 127
+            fi
+            [ "$_gpgnick_need" = 1 ] || exec "$_gpgnick_real" "$@"
+            ;;
+        *) _gpgnick_deep=1; _gpgnick_find || _gpgnick_real='' ;;
+    esac
+    if ! command -v "${GPGNICK_BASH:-bash}" >/dev/null 2>&1; then
+        echo "[gpgnick] needs bash 4.2 or later; none found (set GPGNICK_BASH to one)" >&2
+        exit 127
+    fi
+    exec env -u BASH_ENV -u ENV _GPGNICK_STAGE=2 _GPGNICK_REAL="$_gpgnick_real" "${GPGNICK_BASH:-bash}" -p -- "$0" "$@"
+fi
+
+# --- stage 2, bash.
+
+unset _GPGNICK_STAGE
+REAL=${_GPGNICK_REAL-}
+unset _GPGNICK_REAL
+if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2))); then
+    printf '[gpgnick] needs bash 4.2 or later, not %s (set GPGNICK_BASH to one)\n' "$BASH_VERSION" >&2
+    exit 127
+fi
+set -u -f
+user_umask=$(umask)    # given back to the real gpg the wrapper runs; gpgnick's own files are private
+umask 077
+
+VERSION=0.2.0
+data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+file=${GPGNICK_FILE:-$data_home/gpgnick/nicks.gpg}
+# the same nicknames in plain text, signed, when they are not kept encrypted: nicks.txt beside nicks.gpg
+if [[ $file == *.gpg ]]; then pfile=${file%.gpg}.txt; else pfile=$file.txt; fi
+# store: the one in use (or to be made); mode: enc or plain, or empty before either is there
+store=$file mode=''
+default_bindir=${XDG_BIN_HOME:-$HOME/.local/bin}
+default_linkdir=$data_home/gpgnick/bin
+invoked=${0##*/}
+nl=$'\n'
+
+usage() {
+    cat <<'EOF'
+gpgnick: nicknames and notes for GnuPG keys and subkeys, and a gpg that takes %NICK wherever it takes a key.
+
+  gpgnick [edit]          (also: gpg --nick, gpg --nickname)
+      List the keys and subkeys, secret keys first, then those of which only the public key is here, and edit them:
+          Up/Down (or k/j), PgUp/PgDn, Home/End    move
+          Left     edit the nickname    Right    edit the note
+                   (in the field: Enter keeps it, Esc or Ctrl-C leaves it as it was)
+          Enter    save and quit        Esc      quit without saving
+  gpgnick list
+      Print the same list, and the file's lines for keys this keyring does not have.
+  gpgnick set KEY [--nick NICK] [--note NOTE]
+      Set a key's nickname or note; an empty one clears it. KEY: a fingerprint, a long key ID or %NICK.
+  gpgnick resolve NICK
+      Print the ID %NICK stands for: a fingerprint, with ! for a subkey.
+  gpgnick key [KEY] [--plain | --encrypt]
+      Choose the key the file is signed with, and whether it is encrypted to it (nicks.gpg) or kept in plain text
+      (--plain: nicks.txt, which anyone who can read it can read). With neither, on a terminal: choose from those
+      here that can sign and encrypt, or a new one just for gpgnick, then how to keep the file; elsewhere: print the
+      key. A key must have its secret part here. The file is saved again, as chosen. gpgnick install asks the same
+      when no key has been chosen yet; gpgnick uninstall moves a key it made out of the keyring into
+      ~/gpgnick-key-KEYID.asc, with the nicknames left in plain text, signed with it.
+  gpgnick install [bash] [zsh] [fish] [--bin-dir DIR] [--link-dir DIR] [--no-rc] [--dry-run]
+      Copy gpgnick to ~/.local/bin (--bin-dir), make ~/.local/share/gpgnick/bin/gpg (--link-dir), a link to that
+      copy, and put the link's directory first on PATH, so that gpg takes %NICK: a block between
+      "# >>> gpgnick install >>>" and "# <<< gpgnick install <<<" at the end of ~/.bashrc (macOS: ~/.bash_profile),
+      ~/.zshrc and ~/.config/fish/conf.d/gpgnick.fish, for the shells named or, with none, those installed.
+      --no-rc: no block. Run again to update the copy.
+  gpgnick uninstall [bash] [zsh] [fish] [--bin-dir DIR] [--link-dir DIR] [--no-rc] [--dry-run]
+      Remove the copy, the link and those blocks. The file of nicknames stays.
+  gpgnick status
+      Which gpg is the real one, whether gpg on PATH is the wrapper, the file and its key.
+  gpgnick version | help
+
+  With the wrapper on PATH: gpg -r %NICK ..., gpg --local-user=%NICK ..., gpg --edit-key %NICK; an argument after
+  "--" is never replaced (write ./%name for a file of that name before it).
+EOF
+}
+
+# Every message starts with "[gpgnick] ", so that it is recognised among the output of other programs (git's, say, which
+# runs gpg). say: a warning or an error, on standard error, with any control character (from the file, say) shown as
+# "?"; tell: what a command did, on standard output. What a command is asked for (list, resolve, status) is printed
+# as it is.
+say() { local m="[gpgnick] $*"; printf '%s\n' "${m//[[:cntrl:]]/?}" >&2; }
+die() { say "$*"; exit 1; }
+tell() { printf '[gpgnick] %s\n' "$*"; }
+need_gpg() { [[ -n $REAL ]] || die "no gpg found on PATH (set GPGNICK_GPG to it)"; }
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The table: T_NICK[id], T_NOTE[id], T_ORDER (ids in file order), NICK_TO_ID[nick], file_key.
+
+declare -A T_NICK=() T_NOTE=() NICK_TO_ID=()
+T_ORDER=()
+file_key=''
+
+valid_id() { [[ $1 =~ ^([0-9A-F]{40}|[0-9A-F]{64})!?$ ]]; }
+valid_nick() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && $1 != self ]]; }
+nick_rule='a nickname is letters, digits, ".", "_" and "-", starts with a letter or a digit, has at most 64 of them,
+and is not "self"'
+
+# trim TEXT: TEXT without leading and trailing white space, into TRIMMED.
+trim() {
+    TRIMMED=${1#"${1%%[![:space:]]*}"}
+    TRIMMED=${TRIMMED%"${TRIMMED##*[![:space:]]}"}
+}
+
+ensure_entry() {
+    [[ -n ${T_NICK[$1]+x} ]] && return
+    T_ORDER+=("$1")
+    T_NICK[$1]='' T_NOTE[$1]=''
+}
+
+# parse_table TEXT: the decrypted file. Lines that cannot be used are reported and dropped.
+parse_table() {
+    local text=$1 line id rest nick note n=0
+    while IFS= read -r line; do
+        line=${line%$'\r'}
+        n=$((n + 1))
+        if [[ $line == '#'* ]]; then
+            [[ $line =~ ^#[[:space:]]*(key|recipient):[[:space:]]*([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})[[:space:]]*$ ]] &&
+                file_key=${BASH_REMATCH[2]^^}
+            continue
+        fi
+        [[ -n ${line//[[:space:]]/} ]] || continue
+        if [[ $line != *,* ]]; then say "$store, line $n: not ID,NICK,NOTE; dropped"; continue; fi
+        id=${line%%,*} rest=${line#*,}
+        if [[ $rest == *,* ]]; then nick=${rest%%,*} note=${rest#*,}; else nick=$rest note=''; fi
+        trim "$id"; id=${TRIMMED^^}
+        trim "$nick"; nick=$TRIMMED
+        if ! valid_id "$id"; then say "$store, line $n: $id is not a fingerprint; dropped"; continue; fi
+        if [[ -n ${T_NICK[$id]+x} ]]; then say "$store, line $n: $id is there twice; the first line holds"; continue; fi
+        if [[ -n $nick ]] && ! valid_nick "$nick"; then
+            say "$store, line $n: $nick is not a nickname; dropped, the note is kept"; nick=''
+        fi
+        if [[ -n $nick && -n ${NICK_TO_ID[$nick]+x} ]]; then
+            say "$store, line $n: the nickname $nick is taken by ${NICK_TO_ID[$nick]}; dropped here"; nick=''
+        fi
+        ensure_entry "$id"
+        T_NICK[$id]=$nick T_NOTE[$id]=${note//[[:cntrl:]]/}
+        [[ -z $nick ]] || NICK_TO_ID[$nick]=$id
+    done <<<"$text"
+}
+
+# load_table: read the file, if there is one (nicks.gpg, encrypted, or else nicks.txt, in plain text), and whether it
+# can be trusted into SIG: good when it is signed by its key (file_key), one whose secret part is here (anyone could
+# write a file, or encrypt one to that key; only its owner can sign one), else why not. So a file in plain text put
+# in place of the encrypted one is not trusted either, unless that key signed it. Status 1 when it cannot be read,
+# with the reason, when gpg gave one, in WHY. gpg's status lines go through a file deleted as soon as it is open,
+# apart from the text: the text is not trusted until they have been read.
+# ENC_TO: the key IDs it is encrypted to, and NO_KEY 1 when none of them is here. FILE_HOME: gpg's --homedir for the
+# file, when unlock_with gave it a keyring of its own.
+SIG=good WHY='' ENC_TO='' NO_KEY=0 FILE_HOME=() TEMP_HOME=''
+load_table() {
+    local text st sw sr line signer='' dkey='' bad=0 ok=0 nodata=0 unchecked=''
+    local -a w
+    WHY='' SIG=good ENC_TO='' NO_KEY=0
+    if [[ -e $file ]]; then
+        store=$file mode=enc
+        [[ ! -e $pfile ]] || say "$file and $pfile are both there; the first is used"
+    elif [[ -e $pfile ]]; then
+        store=$pfile mode=plain
+    else
+        store=$file mode=''
+        return 0
+    fi
+    st=$(mktemp "${TMPDIR:-/tmp}/gpgnick.XXXXXX") || return 1
+    # shellcheck disable=SC2094  # written by gpg through one, read back through the other
+    exec {sw}>"$st" {sr}<"$st"
+    rm -f -- "$st"
+    text=$("$REAL" ${FILE_HOME[@]+"${FILE_HOME[@]}"} --batch --quiet --status-fd 3 --decrypt -- "$store" 3>&"$sw" \
+        2>/dev/null)
+    while IFS= read -r line; do
+        IFS=' ' read -r -a w <<<"$line"
+        case ${w[1]-} in
+            DECRYPTION_OKAY) [[ $mode != enc ]] || ok=1 ;;
+            PLAINTEXT) [[ $mode != plain ]] || ok=1 ;;
+            ENC_TO) ENC_TO+=" ${w[2]-}" ;;
+            NO_SECKEY) WHY="no secret key here can decrypt it" NO_KEY=1 ;;
+            NODATA) WHY="it is not gpg data" nodata=1 ;;
+            DECRYPTION_KEY) dkey=${w[3]-} ;;
+            VALIDSIG) if [[ -z $signer || $signer == "${w[11]-}" ]]; then signer=${w[11]-}; else bad=1; fi ;;
+            ERRSIG) if [[ ${w[7]-} == 9 ]]; then unchecked=${w[2]-}; else bad=1; fi ;;   # 9: no such key here
+            BADSIG | REVKEYSIG) bad=1 ;;
+        esac
+    done <&"$sr"
+    exec {sw}>&- {sr}<&-
+    if ((!ok)); then
+        # plain text that is not signed at all: read as it is, to be checked and signed again
+        [[ $mode == plain ]] && ((nodata)) || return 1
+        text=$(<"$store") WHY=''
+    fi
+    parse_table "$text"
+    if ((bad)); then SIG="its signature is bad"
+    elif [[ -n $unchecked && -z $signer ]]; then
+        SIG="the key it is signed with, $unchecked, is not here, so its signature cannot be checked"
+    elif [[ -z $signer ]]; then SIG="it is not signed"
+    elif [[ $signer != "$file_key" ]]; then SIG="it is signed by $signer, not by the key it names"
+    elif [[ $signer != "$dkey" ]] && ! has_secret "$signer"; then SIG="it is signed by a key whose secret part is not here"
+    else SIG=good
+    fi
+}
+
+# has_secret FPR: whether the secret part of the key with primary fingerprint FPR is here.
+has_secret() {
+    local out
+    out=$("$REAL" ${FILE_HOME[@]+"${FILE_HOME[@]}"} --batch --with-colons --list-secret-keys -- "$1" 2>/dev/null) ||
+        return 1
+    [[ $out == *"${nl}fpr:::::::::$1:"* ]]
+}
+
+# mark_subkeys FPR...: IS_SUB[FPR] for each FPR that is a subkey's here. For an ID the file has without ! (set before
+# the subkey was here), so that gpg is given that subkey and not its primary key's choice.
+declare -A IS_SUB=()
+mark_subkeys() {
+    local line sub=0
+    local -a f
+    while IFS= read -r line; do
+        case $line in
+            pub:* | sec:*) sub=0 ;;
+            sub:* | ssb:*) sub=1 ;;
+            fpr:*) if ((sub)); then IFS=: read -r -a f <<<"$line"; IS_SUB[${f[9]-x}]=1; fi ;;
+        esac
+    done < <("$REAL" --batch --with-colons --fixed-list-mode --with-subkey-fingerprint --list-keys -- "$@" 2>/dev/null)
+}
+
+# file_sum: the file's checksum, or none; save_table writes only over the file that was read.
+LOADED_SUM=none/none
+file_sum() {
+    local a=none b=none
+    [[ ! -e $file ]] || a=$(cksum <"$file")
+    [[ ! -e $pfile ]] || b=$(cksum <"$pfile")
+    echo "$a/$b"
+}
+
+# lock, unlock: a directory beside the file, held while it is checked and written.
+locked=0
+lock() {
+    local i
+    for ((i = 0; i < 30; i++)); do
+        if mkdir -- "$file.lock" 2>/dev/null; then locked=1; return 0; fi
+        sleep 0.1
+    done
+    ERR="$file.lock is there: another gpgnick is saving, or one was stopped while it did; remove it if none is running"
+    return 1
+}
+unlock() {
+    ((locked)) || return 0
+    rmdir -- "$file.lock" 2>/dev/null
+    locked=0
+}
+
+serialize() {
+    local id
+    printf '# gpgnick: one line a key, ID,NICK,NOTE. ID is a fingerprint; one that ends in ! is a subkey.\n'
+    printf '# key: %s\n' "$file_key"
+    for id in ${T_ORDER[@]+"${T_ORDER[@]}"}; do
+        [[ -n ${T_NICK[$id]}${T_NOTE[$id]} ]] || continue
+        printf '%s,%s,%s\n' "$id" "${T_NICK[$id]}" "${T_NOTE[$id]}"
+    done
+}
+
+# ask_here: into ASK, the options that have gpg ask for a passphrase on this terminal (pinentry-mode loopback) when
+# there is one, so that it is not asked in a window on a desktop that may not be in front of the user (over ssh);
+# none when there is no terminal, and gpg asks as it is set up to.
+ask_here() {
+    ASK=()
+    if { : </dev/tty; } 2>/dev/null; then ASK=(--pinentry-mode loopback); fi
+}
+
+# save_table: the table signed with $file_key and, as mode says, encrypted to it (nicks.gpg) or in plain text
+# (nicks.txt), through a pipe, into a new file that then takes the old one's place; the other one, if there is one,
+# goes. Under the lock, and only when the files are still those that were read.
+save_table() {
+    [[ -n $file_key ]] || { ERR="no key chosen for the nicknames file: gpgnick key chooses one"; return 1; }
+    [[ -n $mode ]] || mode=enc
+    local to=$file other=$pfile dir tmp err what="sign with and encrypt to"
+    local -a args=(--sign --encrypt --recipient "$file_key")
+    [[ $mode != plain ]] || to=$pfile other=$file args=(--clearsign) what="sign with"
+    dir=${to%/*}
+    [[ $to == */* ]] || dir=.
+    mkdir -p -- "$dir" || { ERR="cannot make $dir"; return 1; }
+    lock || return 1
+    if [[ $(file_sum) != "$LOADED_SUM" ]]; then
+        unlock
+        ERR="$store was changed by another gpgnick since it was read; run again"
+        return 1
+    fi
+    tmp=$dir/.${to##*/}.$$.tmp
+    # not --batch, so that gpg can ask for the passphrase (on this terminal, see ask_here); trusting its key, one
+    # whose secret part is here (or the signing fails): one brought from another machine is often of unknown trust
+    local -a ASK
+    ask_here
+    if ! err=$(serialize | "$REAL" ${FILE_HOME[@]+"${FILE_HOME[@]}"} ${ASK[@]+"${ASK[@]}"} --yes --quiet \
+        --trust-model always --local-user "$file_key" "${args[@]}" \
+        --output "$tmp" 2>&1 >/dev/null); then
+        rm -f -- "$tmp"
+        unlock
+        err=${err%"$nl"} err=${err##*"$nl"} err=${err#gpg: }
+        ERR="gpg could not $what $file_key${err:+: $err}"
+        return 1
+    fi
+    if ! mv -f -- "$tmp" "$to"; then rm -f -- "$tmp"; unlock; ERR="cannot write $to"; return 1; fi
+    rm -f -- "$other"
+    store=$to
+    LOADED_SUM=$(file_sum) SIG=good
+    unlock
+}
+
+# keep_safe MODE: for a key gpgnick did not make, which may one day be deleted or replaced for something else, what
+# losing it would cost, said: the file in MODE could no longer be read (enc) or checked (plain).
+keep_safe() {
+    made_key "$file_key" && return 0
+    if [[ $1 == plain ]]; then
+        say "keep $file_key safe: were it deleted, $pfile could no longer be checked, nor used for %NICK"
+    else
+        say "keep $file_key safe: were it deleted, $file could never be read again (gpg --export-secret-keys makes a copy)"
+    fi
+}
+
+# saved_as: what the file now is, said.
+saved_as() {
+    if [[ $mode == plain ]]; then tell "$store is signed with $file_key, in plain text"
+    else tell "$store is signed with and encrypted to $file_key"
+    fi
+}
+
+# set_nick ID NICK, set_note ID NOTE: change the table; status 1 with $ERR when NICK cannot be used.
+set_nick() {
+    local id=$1 new=$2 old=${T_NICK[$1]-}
+    [[ $new != "$old" ]] || return 0
+    if [[ -n $new ]]; then
+        valid_nick "$new" || { ERR=${nick_rule//"$nl"/ }; return 1; }
+        if [[ -n ${NICK_TO_ID[$new]+x} && ${NICK_TO_ID[$new]} != "$id" ]]; then
+            ERR="$new is already the nickname of ${NICK_TO_ID[$new]}"
+            return 1
+        fi
+    fi
+    ensure_entry "$id"
+    [[ -z $old ]] || unset "NICK_TO_ID[$old]"
+    T_NICK[$id]=$new
+    [[ -z $new ]] || NICK_TO_ID[$new]=$id
+}
+set_note() {
+    ensure_entry "$1"
+    T_NOTE[$1]=${2//[[:cntrl:]]/}
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The keyring as rows, in parallel arrays. R_T: H a group's heading, K a primary key, F its fingerprint, U a user ID,
+# S a subkey.
+
+R_T=() R_KIND=() R_FPR=() R_KEYID=() R_ALGO=() R_CRE=() R_EXP=() R_CAPS=() R_VAL=() R_TXT=() R_PRIM=()
+nrows=0
+declare -A HAVE_SECRET=() ROW_OF_ID=() UID1=()
+
+new_row() {
+    last=$nrows
+    R_T[last]=$1 R_KIND[last]='' R_FPR[last]='' R_KEYID[last]='' R_ALGO[last]='' R_CRE[last]='' R_EXP[last]=''
+    R_CAPS[last]='' R_VAL[last]='' R_TXT[last]='' R_PRIM[last]=-1
+    nrows=$((nrows + 1))
+}
+
+algo_name() {
+    case $1 in
+        1 | 2 | 3) ALGO=rsa$2 ;;
+        16 | 20) ALGO=elg$2 ;;
+        17) ALGO=dsa$2 ;;
+        18) ALGO=ecdh ;;
+        19) ALGO=ecdsa ;;
+        22) ALGO=eddsa ;;
+        25) ALGO=cv25519 ;;
+        26) ALGO=x448 ;;
+        27) ALGO=ed25519 ;;
+        28) ALGO=ed448 ;;
+        *) ALGO=algo$1 ;;
+    esac
+    [[ -z $3 ]] || ALGO=$3
+}
+
+# day EPOCH DEFAULT: the date into DAY, in UTC as gpg prints it.
+day() {
+    local -x TZ=UTC0    # exported: printf's %()T reads it from the environment
+    if [[ -z $1 ]]; then DAY=$2
+    elif [[ $1 =~ ^[0-9]+$ ]]; then printf -v DAY '%(%Y-%m-%d)T' "$1"
+    else DAY=${1:0:4}-${1:4:2}-${1:6:2}
+    fi
+}
+
+validity_word() {
+    case $1 in
+        u) VW=ultimate ;; f) VW=full ;; m) VW=marginal ;; n) VW=never ;; r) VW=revoked ;; e) VW=expired ;;
+        i) VW=invalid ;; d) VW=disabled ;; *) VW=unknown ;;
+    esac
+}
+
+# add_listing S|P LISTING: rows from gpg --with-colons. In the public group (P), keys whose secret part is here are
+# left out: they are in the secret group already.
+add_listing() {
+    local group=$1 text=$2 line t start=0 skip=0 prim=-1 head=-1 keys=0 c own mark
+    local IFS=:
+    local -a f
+    while IFS= read -r line; do
+        # shellcheck disable=SC2206  # split on ":" on purpose; globbing is off
+        f=($line)
+        t=${f[0]-}
+        case $t in
+            sec | pub | ssb | sub)
+                if [[ $t == sec || $t == pub ]]; then
+                    skip=0
+                    if ((head < 0)); then
+                        new_row H; head=$last
+                    fi
+                    start=$nrows
+                fi
+                ((skip)) && continue
+                if [[ $t == sec || $t == pub ]]; then new_row K; prim=$last; keys=$((keys + 1)); else new_row S; fi
+                mark=''
+                if [[ $t == sec || $t == ssb ]]; then
+                    case ${f[14]-} in '' | +) ;; '#') mark='#' ;; *) mark='>' ;; esac
+                fi
+                R_KIND[last]=$t$mark
+                algo_name "${f[3]-}" "${f[2]-}" "${f[16]-}"; R_ALGO[last]=$ALGO
+                R_KEYID[last]=${f[4]-}
+                day "${f[5]-}" '?'; R_CRE[last]=$DAY
+                day "${f[6]-}" never; R_EXP[last]=$DAY
+                c=${f[11]-}; own=${c//[!a-z]/}; R_CAPS[last]=${own^^}
+                R_VAL[last]=${f[1]-}
+                [[ $c != *D* ]] || R_VAL[last]=d
+                R_PRIM[last]=$prim
+                ;;
+            fpr)
+                ((skip)) && continue
+                ((nrows > 0)) || continue
+                [[ (${R_T[last]} == K || ${R_T[last]} == S) && -z ${R_FPR[last]} ]] || continue
+                if [[ ${R_T[last]} == K ]]; then
+                    if [[ $group == P && -n ${HAVE_SECRET[${f[9]}]+x} ]]; then
+                        nrows=$start; last=$((nrows - 1)); skip=1; keys=$((keys - 1)); continue
+                    fi
+                    [[ $group == P ]] || HAVE_SECRET[${f[9]}]=1
+                    R_FPR[last]=${f[9]}
+                    new_row F; R_FPR[last]=${f[9]}; R_PRIM[last]=$prim
+                else
+                    R_FPR[last]=${f[9]}
+                fi
+                ;;
+            uid)
+                ((skip)) && continue
+                ((prim >= 0)) || continue
+                new_row U
+                printf -v R_TXT[last] '%b' "${f[9]-}"
+                R_TXT[last]=${R_TXT[last]//[[:cntrl:]]/?}
+                # a key made for gpgnick (see make_key) is gpgnick's own, not one to give a nickname: not listed
+                if [[ -z ${UID1[$prim]+x} && ${R_TXT[last]} == 'gpgnick nicknames ('* ]]; then
+                    nrows=$start; last=$((nrows - 1)); skip=1; keys=$((keys - 1)); continue
+                fi
+                R_VAL[last]=${f[1]-}
+                R_PRIM[last]=$prim
+                [[ -n ${UID1[$prim]+x} ]] || UID1[$prim]=${R_TXT[last]}
+                ;;
+        esac
+    done <<<"$text"
+    if ((head >= 0)); then
+        if ((keys <= 0)); then
+            nrows=$head
+        elif [[ $group == S ]]; then
+            R_TXT[head]="Secret keys ($keys)"
+        else
+            R_TXT[head]="Public keys only ($keys)"
+        fi
+    fi
+}
+
+row_id() { if [[ ${R_T[$1]} == S ]]; then ID=${R_FPR[$1]}!; else ID=${R_FPR[$1]}; fi; }
+
+# load_keyring: the rows, and the table's ids put in the form the rows have (a subkey's with !, a primary's without).
+load_keyring() {
+    local s p i alt
+    s=$("$REAL" --batch --with-colons --fixed-list-mode --with-subkey-fingerprint --list-secret-keys 2>/dev/null) || s=''
+    p=$("$REAL" --batch --with-colons --fixed-list-mode --with-subkey-fingerprint --list-keys 2>/dev/null) || p=''
+    add_listing S "$s"
+    add_listing P "$p"
+    for ((i = 0; i < nrows; i++)); do
+        [[ (${R_T[i]} == K || ${R_T[i]} == S) && -n ${R_FPR[i]} ]] || continue
+        row_id "$i"
+        ROW_OF_ID[$ID]=$i
+        if [[ ${R_T[i]} == S ]]; then alt=${ID%!}; else alt=$ID!; fi
+        [[ -n ${T_NICK[$alt]+x} && -z ${T_NICK[$ID]+x} ]] || continue
+        rename_entry "$alt" "$ID"
+    done
+}
+
+rename_entry() {
+    local old=$1 new=$2 k
+    T_NICK[$new]=${T_NICK[$old]} T_NOTE[$new]=${T_NOTE[$old]}
+    unset "T_NICK[$old]" "T_NOTE[$old]"
+    for k in "${!T_ORDER[@]}"; do [[ ${T_ORDER[k]} != "$old" ]] || T_ORDER[k]=$new; done
+    [[ -z ${T_NICK[$new]} ]] || NICK_TO_ID[${T_NICK[$new]}]=$new
+}
+
+# key_cols T KIND ALGO KEYID CREATED EXPIRES CAPS STATUS NICK NOTE: a line of a key's columns, into LINE, without
+# trailing spaces: KIND indented as a primary key's (T is K) or as a subkey's. nick_cols NICK NOTE: the last two on a
+# line of their own. The widths are here alone, for each row (row_text) and the labels over them (head_text), so that
+# the two cannot drift apart.
+key_cols() {
+    if [[ $1 == K ]]; then printf -v LINE '  %-6s' "$2"; else printf -v LINE '    %-4s' "$2"; fi
+    printf -v LINE '%s%-9s %-16s  %-10s  %-10s  %-6s %-8s %-14s %s' "$LINE" "${@:3}"
+    LINE=${LINE%"${LINE##*[! ]}"}
+}
+nick_cols() {
+    printf -v LINE '          %-14s %s' "$1" "$2"
+    LINE=${LINE%"${LINE##*[! ]}"}
+}
+
+# head_text [PART]: the labels over the columns of a key's line, into LINE; PART as for row_text: 1 over its line without
+# its nickname and note, 2 over those alone.
+head_text() {
+    case ${1-} in
+        1) key_cols K Type Algorithm 'Key ID' Created Expires Usage Status '' '' ;;
+        2) nick_cols Nickname Note ;;
+        *) key_cols K Type Algorithm 'Key ID' Created Expires Usage Status Nickname Note ;;
+    esac
+}
+
+# row_text I [PART]: the row as one line of text, into LINE. For a key or subkey, PART 1 is its line without its
+# nickname and note, and PART 2 those alone, for the editor's two-line rows.
+row_text() {
+    local i=$1 part=${2-} nick note st=''
+    case ${R_T[i]} in
+        H) LINE=${R_TXT[i]} ;;
+        K | S)
+            row_id "$i"
+            nick=${T_NICK[$ID]-} note=${T_NOTE[$ID]-}
+            nick=${nick//[[:cntrl:]]/?} note=${note//[[:cntrl:]]/?}
+            if [[ $part == 2 ]]; then nick_cols "${nick:+%$nick}" "$note"; return; fi
+            [[ $part != 1 ]] || nick='' note=''
+            case ${R_VAL[i]} in r) st=revoked ;; e) st=expired ;; d) st=disabled ;; i) st=invalid ;; esac
+            key_cols "${R_T[i]}" "${R_KIND[i]}" "${R_ALGO[i]}" "${R_KEYID[i]}" "${R_CRE[i]}" "${R_EXP[i]}" \
+                "[${R_CAPS[i]}]" "$st" "${nick:+%$nick}" "$note"
+            ;;
+        F) printf -v LINE '          %s' "${R_FPR[i]}" ;;
+        U) validity_word "${R_VAL[i]}"; printf -v LINE '          uid  [%s] %s' "$VW" "${R_TXT[i]}" ;;
+    esac
+}
+
+# find_key SPEC: the table id SPEC names, into FOUND: %NICK, a fingerprint (one this keyring lacks is taken as given)
+# or a key ID of a key or subkey here. Status 1 with $ERR otherwise.
+find_key() {
+    local s=$1 fp i n=0
+    if [[ $s == %* ]]; then
+        s=${s#%}
+        [[ -n ${NICK_TO_ID[$s]+x} ]] || { ERR="no key has the nickname $s"; return 1; }
+        FOUND=${NICK_TO_ID[$s]}
+        return 0
+    fi
+    s=${s#0[xX]} s=${s^^}
+    if [[ $s =~ ^([0-9A-F]{40}|[0-9A-F]{64})(!?)$ ]]; then
+        fp=${BASH_REMATCH[1]}
+        if [[ -n ${ROW_OF_ID[$fp]+x} ]]; then FOUND=$fp
+        elif [[ -n ${ROW_OF_ID[$fp!]+x} ]]; then FOUND=$fp!
+        else FOUND=$s
+        fi
+        return 0
+    fi
+    if [[ $s =~ ^[0-9A-F]{8}$ ]]; then
+        ERR="$1: a short key ID is easily forged; give the long one (16 digits) or the fingerprint"
+        return 1
+    fi
+    if [[ $s =~ ^[0-9A-F]{16}$ ]]; then
+        for ((i = 0; i < nrows; i++)); do
+            [[ (${R_T[i]} == K || ${R_T[i]} == S) && ${R_KEYID[i]} == *"$s" ]] || continue
+            row_id "$i"; FOUND=$ID; n=$((n + 1))
+        done
+        ((n == 1)) && return 0
+        if ((n == 0)); then ERR="no key or subkey here has the ID $s"; else ERR="$n keys have the ID $s; give a fingerprint"; fi
+        return 1
+    fi
+    ERR="$1: give a fingerprint, a long key ID or %NICK"
+    return 1
+}
+
+# resolve_key SPEC [plain]: the primary fingerprint of the key SPEC names, into RCP, when its secret part is here and
+# it can sign and, but for a file in plain text, encrypt. Status 1 with $ERR otherwise.
+resolve_key() {
+    local s=$1 out line n=0 caps='' fp=''
+    local -a f
+    if [[ $s == %* ]]; then find_key "$s" || return 1; s=${FOUND%!}; fi
+    out=$("$REAL" --batch --with-colons --fixed-list-mode --list-secret-keys -- "$s" 2>/dev/null) ||
+        { ERR="no key whose secret part is here matches $1"; return 1; }
+    while IFS= read -r line; do
+        case $line in
+            sec:*) n=$((n + 1)); IFS=: read -r -a f <<<"$line"; caps=${f[11]-} ;;
+            fpr:*) [[ -n $fp ]] || { IFS=: read -r -a f <<<"$line"; fp=${f[9]-}; } ;;
+        esac
+    done <<<"$out"
+    ((n == 1)) || { ERR="$n keys match $1; give a fingerprint"; return 1; }
+    [[ ${2-} == plain || $caps == *E* ]] || { ERR="$1 has no usable encryption subkey"; return 1; }
+    [[ $caps == *S* ]] || { ERR="$1 has no usable signing key"; return 1; }
+    RCP=$fp
+}
+
+# load_all [ask]: the file and the keyring. A file encrypted to no key here: with ask, on a terminal, it may be unlocked
+# for this time with a key file (unlock_with); else, or when that fails too, what can be done is said, and gpgnick
+# stops: gpgnick does not set the file aside, or delete it, itself.
+load_all() {
+    need_gpg
+    LOADED_SUM=$(file_sum)
+    if ! load_table; then
+        if ((NO_KEY)); then
+            if [[ ${1-} != ask || ! -t 0 || ! -t 1 ]] || ! unlock_with; then
+                say "$store cannot be read: it is encrypted to${ENC_TO:- a key that is not here}, and no key in this keyring can decrypt it"
+                die "gpg --import that key, or, to start again without these nicknames, delete $store yourself"
+            fi
+        else
+            die "cannot read $store${WHY:+: $WHY}"
+        fi
+    fi
+    [[ $SIG == good ]] || say "warning: $store cannot be trusted: $SIG; check it with gpgnick list, then gpgnick key signs it again"
+    load_keyring
+}
+
+# unlock_with: asked first, a key file (an exported secret key, as gpgnick uninstall keeps one) imported into a keyring
+# of its own (TEMP_HOME, gone when gpgnick ends), with which the file is read, and saved, this time; the keyring the
+# keys are listed from is still the usual one. Status 1 when not wanted, or when that key cannot read it either.
+unlock_with() {
+    local path
+    say "$store cannot be read: it is encrypted to${ENC_TO:- a key that is not here}, and no key in this keyring can decrypt it"
+    menu "[gpgnick] Unlock it with a key file?" "Yes" "No" && ((CHOICE == 0)) || return 1
+    IFS= read -r -e -p "[gpgnick] Key file: " path || return 1
+    [[ -n $path ]] || return 1
+    # shellcheck disable=SC2088  # a "~/" typed at the prompt, which read does not expand
+    [[ $path != '~/'* ]] || path=$HOME/${path#'~/'}
+    [[ -f $path && -r $path ]] || { say "cannot read $path"; return 1; }
+    TEMP_HOME=$(mktemp -d "${TMPDIR:-/tmp}/gpgnick-home.XXXXXX") || return 1
+    if ! "$REAL" --homedir "$TEMP_HOME" --batch --quiet --import -- "$path" 2>/dev/null; then
+        say "gpg could not import $path"
+        return 1
+    fi
+    FILE_HOME=(--homedir "$TEMP_HOME")
+    [[ -n ${GPG_TTY-} ]] || { GPG_TTY=$(tty) && export GPG_TTY; }
+    LOADED_SUM=$(file_sum)
+    if ! load_table; then
+        say "the key in $path cannot read $store either"
+        FILE_HOME=()
+        return 1
+    fi
+    UNLOCKED="unlocked with $path, this time only: to keep using that key, gpg --import it, then gpgnick key"
+    tell "$UNLOCKED"
+}
+UNLOCKED=''
+
+# temp_home_gone: the keyring unlock_with made, and its gpg-agent, gone.
+temp_home_gone() {
+    [[ -n $TEMP_HOME ]] || return 0
+    GNUPGHOME=$TEMP_HOME gpgconf --kill gpg-agent 2>/dev/null
+    rm -rf -- "$TEMP_HOME"
+    TEMP_HOME=''
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Commands.
+
+cmd_list() {
+    (($# == 0)) || { usage >&2; exit 2; }
+    load_all
+    local i id first=1 n=0
+    # the labels over the columns once, above the first group
+    ((nrows == 0)) || { head_text; printf '%s\n' "$LINE"; }
+    for ((i = 0; i < nrows; i++)); do
+        if [[ ${R_T[i]} == H ]]; then ((first)) || echo; first=0; fi
+        row_text "$i"
+        printf '%s\n' "$LINE"
+    done
+    for id in ${T_ORDER[@]+"${T_ORDER[@]}"}; do
+        [[ -z ${ROW_OF_ID[$id]+x} && -n ${T_NICK[$id]}${T_NOTE[$id]} ]] || continue
+        if ((n == 0)); then ((first)) || echo; echo "In $store, not in this keyring"; fi
+        n=$((n + 1))
+        printf '  %-66s %-14s %s\n' "$id" "${T_NICK[$id]:+%${T_NICK[$id]}}" "${T_NOTE[$id]}"
+    done
+    ((nrows > 0 || n > 0)) || echo "no keys"
+}
+
+cmd_set() {
+    (($# >= 1)) || { usage >&2; exit 2; }
+    local spec=$1 nick='' note='' has_nick=0 has_note=0
+    shift
+    while (($#)); do
+        case $1 in
+            --nick | --nickname) (($# >= 2)) || die "set: $1 needs a value"; nick=$2 has_nick=1; shift 2 ;;
+            --note) (($# >= 2)) || die "set: $1 needs a value"; note=$2 has_note=1; shift 2 ;;
+            *) die "set: unknown argument $1" ;;
+        esac
+    done
+    ((has_nick || has_note)) || die "set: give --nick, --note or both"
+    load_all
+    find_key "$spec" || die "set: $ERR"
+    [[ -n ${ROW_OF_ID[$FOUND]+x} ]] || say "set: $FOUND is not in this keyring; set as given"
+    if ((has_nick)); then set_nick "$FOUND" "${nick#%}" || die "set: $ERR"; fi
+    ((has_note)) && set_note "$FOUND" "$note"
+    save_table || die "set: $ERR"
+}
+
+cmd_resolve() {
+    (($# == 1)) || { usage >&2; exit 2; }
+    need_gpg
+    load_table || die "cannot read $store${WHY:+: $WHY}"
+    [[ $SIG == good ]] ||
+        die "$store cannot be trusted: $SIG; check it with gpgnick list, then gpgnick key signs it again"
+    local n=${1#%} id
+    [[ -n ${NICK_TO_ID[$n]+x} ]] || die "no key has the nickname $n"
+    id=${NICK_TO_ID[$n]}
+    if [[ $id != *! ]]; then
+        mark_subkeys "$id"
+        [[ -z ${IS_SUB[$id]+x} ]] || id+='!'
+    fi
+    printf '%s\n' "$id"
+}
+
+cmd_key() {
+    local key='' how=''
+    while (($#)); do
+        case $1 in
+            --plain) how=plain ;;
+            --encrypt) how=enc ;;
+            -*) usage >&2; exit 2 ;;
+            *) [[ -z $key ]] || { usage >&2; exit 2; }; key=$1 ;;
+        esac
+        shift
+    done
+    load_all ask
+    if [[ -z $key && -z $how ]]; then
+        if [[ -t 0 && -t 1 ]]; then
+            choose_key
+            (($? != 1)) || tell "nothing changed"
+            return 0
+        fi
+        if [[ -n $file_key ]]; then echo "$file_key"; else echo "none yet"; fi
+        return
+    fi
+    if [[ -n $key ]]; then
+        [[ -n $how ]] || how=enc
+        resolve_key "$key" "$how" || die "key: $ERR"
+        file_key=$RCP
+        keep_safe "$how"
+    else
+        [[ -n $file_key ]] || die "key: no key chosen yet: gpgnick key KEY chooses one"
+    fi
+    [[ $how != plain || $mode == plain ]] ||
+        say "the nicknames and notes are now in plain text in $pfile: anyone who can read that file can read them"
+    [[ $SIG == good ]] || say "signed again as it was: you vouch for what is in it (gpgnick list shows it)"
+    mode=$how
+    save_table || die "key: $ERR"
+    saved_as
+}
+
+self_path() {
+    local p=$0 l
+    while [[ -L $p ]]; do
+        l=$(readlink -- "$p")
+        if [[ $l == /* ]]; then p=$l; else p=${p%/*}/$l; fi
+    done
+    [[ $p == */* ]] || p=./$p
+    SELF=$(cd -- "${p%/*}" && pwd -P)/${p##*/}
+}
+
+# The block install writes into a shell's startup file, between these two lines.
+rc_begin='# >>> gpgnick install >>>'
+rc_end='# <<< gpgnick install <<<'
+
+# rc_file SHELL: the startup file for SHELL's block, into RC. Files read after the system's own PATH setup (macOS's
+# path_helper runs from /etc/zprofile, after ~/.zshenv, and would move the directory back): bash ~/.bashrc
+# (~/.bash_profile on macOS, whose terminals start login shells), zsh ~/.zshrc, fish a file of its own in conf.d.
+rc_file() {
+    case $1 in
+        bash) if [[ $(uname -s) == Darwin ]]; then RC=$HOME/.bash_profile; else RC=$HOME/.bashrc; fi ;;
+        zsh) RC=${ZDOTDIR:-$HOME}/.zshrc ;;
+        fish) RC=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/gpgnick.fish ;;
+    esac
+}
+
+sh_quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+fish_quote() { local s=${1//\\/\\\\}; printf "'%s'" "${s//\'/\\\'}"; }
+
+# rc_block SHELL DIR: the block that puts DIR first on PATH, unless it is first already.
+rc_block() {
+    local q
+    printf '%s\n' "$rc_begin" "# Written by 'gpgnick install', removed by 'gpgnick uninstall'. It puts the gpg that takes %NICK first" \
+        "# on PATH: keep it after every other line that changes PATH."
+    # shellcheck disable=SC2016  # $PATH is for the shell that reads the block
+    if [[ $1 == fish ]]; then
+        q=$(fish_quote "$2")
+        printf 'test "$PATH[1]" = %s; or set -gx PATH %s $PATH\n' "$q" "$q"
+    else
+        q=$(sh_quote "$2")
+        printf 'case $PATH in %s | %s:*) ;; *) export PATH=%s:"$PATH" ;; esac\n' "$q" "$q" "$q"
+    fi
+    printf '%s\n' "$rc_end"
+}
+
+# awk programs on a startup file. with: its first block replaced by $GPGNICK_BLOCK where it stands, later ones
+# dropped, status 1 when it has none. without: no block, nor the blank line before one. A begin line with no end line
+# after it is not a block: it and what follows stay.
+# shellcheck disable=SC2016  # awk programs
+awk_with='
+    $0 == b && !skip { skip = 1; n = 0; next }
+    skip {
+        kept[++n] = $0
+        if ($0 == e) { skip = 0; if (!done) print ENVIRON["GPGNICK_BLOCK"]; done = 1 }
+        next
+    }
+    { print }
+    END { if (skip) { print b; for (i = 1; i <= n; i++) print kept[i] }; exit !done }'
+# shellcheck disable=SC2016  # awk programs
+awk_without='
+    $0 == b && !skip { skip = 1; n = 0; hb = held; held = 0; next }
+    skip { kept[++n] = $0; if ($0 == e) skip = 0; next }
+    $0 == "" { if (held) print ""; held = 1; next }
+    { if (held) print ""; held = 0; print }
+    END {
+        if (skip) { if (hb) print ""; print b; for (i = 1; i <= n; i++) print kept[i] }
+        else if (held) print ""
+    }'
+
+# rc_write SHELL DIR DRY: put the block into SHELL's startup file: where a block stands already, or at the end.
+rc_write() {
+    local block new old=''
+    rc_file "$1"
+    block=$(rc_block "$1" "$2")
+    if ! { [[ -f $RC ]] && new=$(GPGNICK_BLOCK=$block awk -v b="$rc_begin" -v e="$rc_end" "$awk_with" "$RC"); }; then
+        [[ ! -f $RC ]] || old=$(<"$RC")
+        new=$block
+        [[ -z $old ]] || new=$old$nl$nl$block
+    fi
+    if [[ -f $RC && $(<"$RC") == "$new" ]]; then tell "$RC: already set up"; return 0; fi
+    if (($3)); then tell "would write into $RC:"; printf '%s\n' "$block"; return 0; fi
+    mkdir -p -- "${RC%/*}" || die "install: cannot make ${RC%/*}"
+    rc_backup
+    printf '%s\n' "$new" >"$RC" || die "install: cannot write $RC$BAK"     # in place: a symbolic link stays one
+    tell "set up $1 in $RC$BAK"
+}
+
+# rc_backup: a copy of $RC, if there is one, as $RC.gpgnick~ before it is written; what was said of it into BAK.
+rc_backup() {
+    BAK=''
+    [[ -f $RC ]] || return 0
+    cp -p -- "$RC" "$RC.gpgnick~" || die "cannot copy $RC to $RC.gpgnick~; left as it is"
+    BAK=" (as it was: $RC.gpgnick~)"
+}
+
+# rc_remove SHELL DRY: take the block out of SHELL's startup file; fish's file goes when nothing else is left in it.
+rc_remove() {
+    local rest
+    rc_file "$1"
+    [[ -f $RC ]] && grep -qxF -- "$rc_begin" "$RC" || return 0
+    if (($2)); then tell "would remove the gpgnick block from $RC"; return 0; fi
+    rest=$(awk -v b="$rc_begin" -v e="$rc_end" "$awk_without" "$RC")
+    if [[ $1 == fish && -z ${rest//[[:space:]]/} ]]; then
+        rm -f -- "$RC" && tell "removed $RC"
+    else
+        rc_backup
+        printf '%s\n' "$rest" >"$RC" && tell "removed the gpgnick block from $RC$BAK"
+    fi
+}
+
+# is_gpgnick PATH: whether PATH (through links) is a copy of this program; ours_link PATH: whether PATH is a link
+# install made, still leading to a copy, or left dangling by one that is gone.
+is_gpgnick() { [[ -f $1 ]] && grep -q -m 1 '^# gpgnick: nicknames and notes for GnuPG keys' -- "$1" 2>/dev/null; }
+ours_link() { [[ -L $1 ]] && { is_gpgnick "$1" || [[ $(readlink -- "$1") == */gpgnick ]]; }; }
+
+# version_of PATH: the VERSION a copy of gpgnick has, into VER ('' when none).
+version_of() { VER=$(grep -m 1 '^VERSION=' -- "$1" 2>/dev/null); VER=${VER#VERSION=}; }
+
+# older A B: whether version A comes before version B, number by number.
+older() {
+    local -a a b
+    local i
+    IFS=. read -r -a a <<<"$1"
+    IFS=. read -r -a b <<<"$2"
+    for ((i = 0; i < ${#a[@]} || i < ${#b[@]}; i++)); do
+        [[ ${a[i]-0} =~ ^[0-9]+$ && ${b[i]-0} =~ ^[0-9]+$ ]] || return 1
+        ((10#${a[i]-0} == 10#${b[i]-0})) || return $((10#${a[i]-0} > 10#${b[i]-0}))
+    done
+    return 1
+}
+
+# copy_here: ./gpgnick, when it is a copy of gpgnick other than the file running, into HERE, its
+# version into VER, and how it stands to the one running into CMP: newer, older, other (the same version, changed) or
+# same.
+copy_here() {
+    HERE=./gpgnick
+    if ! is_gpgnick "$HERE" || [[ $HERE -ef $SELF ]]; then return 1; fi
+    version_of "$HERE"
+    if cmp -s -- "$HERE" "$SELF"; then CMP=same
+    elif older "$VERSION" "$VER"; then CMP=newer
+    elif older "$VER" "$VERSION"; then CMP=older
+    else CMP=other
+    fi
+}
+
+# here_note: when this directory has a gpgnick (copy_here) that is not the one running, say so on stderr; nothing when
+# the two are the same, and nothing from the wrapper. The same in pieces for the editor's banner: HERE_RUN, HERE_WHERE
+# (the one running) and HERE_NOT (the one here).
+HERE_RUN='' HERE_WHERE='' HERE_NOT=''
+
+here_note() {
+    local what how
+    self_path
+    copy_here && [[ $CMP != same ]] || return 0
+    what="gpgnick $VERSION"
+    [[ ! $SELF -ef $default_bindir/gpgnick ]] || what="installed $what"
+    case $CMP in newer) how=newer ;; older) how=older ;; *) how='the same version, changed' ;; esac
+    say "running ${what/#installed/the installed} ($SELF), not the one in this directory: $HERE (${VER:-no version}, $how)"
+    HERE_RUN="Currently running $what" HERE_WHERE="(${SELF/#"$HOME"/\~})"
+    HERE_NOT="not $HERE here (${VER:-no version}, $how)."
+}
+
+# install_args ARGS: --bin-dir DIR, --link-dir DIR, --dry-run, --no-rc and shell names, into bin, dir, dry, rc and
+# shells.
+install_args() {
+    bin=$default_bindir dir=$default_linkdir dry=0 rc=1 shells=()
+    while (($#)); do
+        case $1 in
+            --bin-dir) (($# >= 2)) || die "$cmd: --bin-dir needs a directory"; bin=$2; shift 2 ;;
+            --link-dir) (($# >= 2)) || die "$cmd: --link-dir needs a directory"; dir=$2; shift 2 ;;
+            --dry-run) dry=1; shift ;;
+            --no-rc) rc=0; shift ;;
+            bash | zsh | fish) shells+=("$1"); shift ;;
+            *) usage >&2; exit 2 ;;
+        esac
+    done
+    [[ $bin == /* ]] || bin=$PWD/$bin
+    [[ $dir == /* ]] || dir=$PWD/$dir
+}
+
+cmd_install() {
+    local cmd=install bin dir dry rc s target tmp old
+    local -a shells
+    install_args "$@"
+    self_path
+    target=$bin/gpgnick
+    # the copy: a new file put in place of the old one (a link included, which is replaced, not written through)
+    if [[ -e $target || -L $target ]] && ! is_gpgnick "$target" && ! ours_link "$target"; then
+        die "install: $target is there and is not gpgnick; remove it first"
+    fi
+    if [[ ! -L $target && $target -ef $SELF ]]; then
+        tell "$target: this is the installed copy, gpgnick $VERSION; to update it, run install from the new gpgnick"
+    elif ((dry)); then
+        tell "would copy $SELF to $target"
+    else
+        old=''
+        if [[ -f $target ]]; then version_of "$target"; old=$VER; fi
+        mkdir -p -- "$bin" || die "install: cannot make $bin"
+        tmp=$bin/.gpgnick.$$.tmp
+        if ! { cp -- "$SELF" "$tmp" && chmod 755 -- "$tmp" && mv -f -- "$tmp" "$target"; }; then
+            rm -f -- "$tmp"
+            die "install: cannot write $target"
+        fi
+        if [[ -n $old ]]; then tell "updated $target, gpgnick $old to $VERSION"; else tell "installed $target"; fi
+    fi
+    # the gpg that takes %NICK: a link to the copy
+    if [[ -L $dir/gpg && $(readlink -- "$dir/gpg") == "$target" ]]; then
+        tell "$dir/gpg already leads to $target"
+    elif [[ -e $dir/gpg || -L $dir/gpg ]] && ! ours_link "$dir/gpg"; then
+        die "install: $dir/gpg is there and is not gpgnick's; remove it first"
+    elif ((dry)); then
+        tell "would make $dir/gpg, a link to $target"
+    else
+        mkdir -p -- "$dir" || die "install: cannot make $dir"
+        rm -f -- "$dir/gpg"
+        ln -s -- "$target" "$dir/gpg" || die "install: cannot make $dir/gpg"
+        tell "made $dir/gpg, a link to $target"
+    fi
+    case :$PATH: in
+        *:"$bin":*) ;;
+        *) tell "$bin is not on PATH: run gpgnick as $target, or as gpg --nick" ;;
+    esac
+    if ((!rc)); then
+        tell "put $dir first on PATH yourself"
+    else
+        if ((${#shells[@]} == 0)); then
+            for s in bash zsh fish; do command -v "$s" >/dev/null 2>&1 && shells+=("$s"); done
+        fi
+        for s in ${shells[@]+"${shells[@]}"}; do rc_write "$s" "$dir" "$dry"; done
+    fi
+    ((dry)) || install_key
+    # last, so that it is what is left to do once install is done
+    ((!rc || dry)) || tell "open a new shell; gpgnick status there should say that gpg on PATH is the wrapper"
+}
+
+# install_key: when no key has been chosen for the file yet, choose one on a terminal as gpgnick key does;
+# with none, or cancelled, it says how to choose one later; when one has, it says which.
+install_key() {
+    local later="gpgnick key chooses one later"
+    [[ -n $REAL ]] || { tell "no gpg found: the nicknames file needs it, and a key; $later"; return 0; }
+    LOADED_SUM=$(file_sum)
+    if ! load_table; then say "cannot read $store${WHY:+: $WHY}; its key is left as it is"; return 0; fi
+    if [[ -n $file_key ]]; then
+        # chosen before: said, so that install does not end without a word on the file
+        if [[ $SIG == good ]]; then saved_as; else say "$store cannot be trusted: $SIG; gpgnick key signs it again"; fi
+        return 0
+    fi
+    if [[ ! -t 0 || ! -t 1 ]]; then tell "no key chosen for the nicknames file yet: $later"; return 0; fi
+    choose_key
+    (($? != 1)) || tell "no key chosen: $later"
+    return 0
+}
+
+# choose_key: on the terminal, how the file is to be kept (encrypted and signed, or signed only, in plain text; said
+# what the latter means, and asked again, when it was not so already), then the key it is to be signed with (a new
+# one just for gpgnick, or one of those here that can sign and, to encrypt, encrypt; or, when none can, whether to
+# make one); then the file saved so. A file that cannot be trusted is signed only once its owner says that what is in
+# it is right. Status 1 when cancelled, 2 when it failed (said why).
+choose_key() {
+    local i start=0 how
+    local -a fprs=() names=()
+    if [[ $SIG != good ]]; then
+        say "$store cannot be trusted: $SIG"
+        say "signing it vouches for what is in it: check that first (gpgnick list)"
+        menu_cur=1
+        menu "[gpgnick] Sign it as it is?" "Yes" "No" && ((CHOICE == 0)) || return 1
+    fi
+    [[ $mode != plain ]] || menu_cur=1
+    menu "[gpgnick] How should the nicknames file be kept?" "Encrypted and signed: only that key can read it" \
+        "Signed only, in plain text: whoever can read the file can read it" || return 1
+    how=enc
+    if ((CHOICE == 1)); then
+        how=plain
+        if [[ $mode != plain ]]; then
+            tell "in plain text, the nicknames and notes in $pfile can be read by anyone who can read that file"
+            menu_cur=1
+            menu "[gpgnick] Keep them in plain text?" "Yes" "No" && ((CHOICE == 0)) || return 1
+        fi
+    fi
+    # a new key first, and marked at first unless one is in use: a key kept for gpgnick alone is not deleted, nor
+    # changed, for anything else
+    usable_keys "$how"
+    if ((${#UK_FPR[@]})); then
+        fprs=("${UK_FPR[@]}") names=("A new key just for gpgnick (recommended)")
+        for i in "${!fprs[@]}"; do
+            names+=("${UK_NAME[i]}")
+            [[ ${fprs[i]} != "$file_key" ]] || names[i + 1]+="  (in use)" start=$((i + 1))
+        done
+        menu_cur=$start
+        menu "[gpgnick] Which key should sign the nicknames file?" "${names[@]}" || return 1
+        i=$((CHOICE - 1))
+    else
+        if [[ $how == plain ]]; then tell "no key here can sign"; else tell "no key here can both sign and encrypt"; fi
+        menu "[gpgnick] Make a key just for gpgnick?" "Yes" "No" && ((CHOICE == 0)) || return 1
+        i=-1
+    fi
+    [[ -n ${GPG_TTY-} ]] || { GPG_TTY=$(tty) && export GPG_TTY; }
+    if ((i >= 0)); then
+        file_key=${fprs[i]}
+        keep_safe "$how"
+    else
+        make_key || { say "gpg could not make the key"; return 2; }
+        file_key=$MADE
+    fi
+    mode=$how
+    save_table || { say "$ERR"; return 2; }
+    saved_as
+}
+
+# usable_keys MODE: the keys whose secret part is here and that can sign and, for enc, encrypt, their fingerprints
+# into UK_FPR and their first user ID and key ID into UK_NAME.
+usable_keys() {
+    local line caps='' fp='' uid='' kid='' want=0
+    local -a f
+    UK_FPR=() UK_NAME=()
+    while IFS= read -r line; do
+        IFS=: read -r -a f <<<"$line"
+        case ${f[0]-} in
+            sec)
+                ((want)) && [[ -n $fp ]] && UK_FPR+=("$fp") UK_NAME+=("${uid:-(no user ID)}  $kid")
+                caps=${f[11]-} kid=${f[4]-} fp='' uid='' want=0
+                [[ $caps == *S* && ($1 == plain || $caps == *E*) ]] && want=1
+                ;;
+            fpr) [[ -n $fp ]] || fp=${f[9]-} ;;
+            uid) if [[ -z $uid ]]; then printf -v uid '%b' "${f[9]-}"; uid=${uid//[[:cntrl:]]/?}; fi ;;
+        esac
+    done < <("$REAL" --batch --with-colons --fixed-list-mode --list-secret-keys 2>/dev/null)
+    ((want)) && [[ -n $fp ]] && UK_FPR+=("$fp") UK_NAME+=("${uid:-(no user ID)}  $kid")
+    return 0
+}
+
+# make_key: a new key just for gpgnick, its fingerprint into MADE: gpg's default algorithms, for signing and for
+# encryption, not expiring (the file could not be saved after); gpg asks for its passphrase.
+make_key() {
+    local uid out line
+    local -a ASK
+    uid="gpgnick nicknames ($(id -un)@$(uname -n))"
+    tell "making a key for $uid; gpg asks for its passphrase"
+    # not --batch: gpg asks for the passphrase (on this terminal, see ask_here)
+    ask_here
+    out=$("$REAL" ${ASK[@]+"${ASK[@]}"} --status-fd 1 --quick-gen-key "$uid" default default never) || return 1
+    MADE=''
+    while IFS= read -r line; do
+        [[ $line == '[GNUPG:] KEY_CREATED '* ]] && MADE=${line##* }
+    done <<<"$out"
+    [[ -n $MADE ]]
+}
+
+# menu QUESTION OPTION...: QUESTION and the options under it, where the cursor is, the chosen one marked; Up and Down
+# (or k and j) choose, Enter takes it, Esc or Ctrl-C (which does not stop gpgnick here: its trap only marks it, and
+# read_key, waking up now and then, sees that) cancels. What was chosen, or that nothing was, then replaces the
+# options. The one marked at first is menu_cur's (then 0 again). The index taken into CHOICE; status 1 when
+# cancelled.
+menu_stty='' menu_int=0 menu_cur=0
+menu() {
+    local q=$1 n i cur=$menu_cur line
+    shift
+    local -a opts=("$@")
+    n=${#opts[@]}
+    term_size
+    menu_stty=$(stty -g) menu_int=0 menu_cur=0
+    stty -echo
+    trap 'menu_int=1' INT
+    printf '\e[?25l'
+    clip "$q" "$cols"; printf '%s\n' "$CLIPPED"
+    while :; do
+        for ((i = 0; i < n; i++)); do
+            clip "${opts[i]}" $((cols - 2))
+            if ((i == cur)); then line="${C_SEL}» $CLIPPED${C_OFF}"; else line="  $CLIPPED"; fi
+            printf '\r\e[K%s\n' "$line"
+        done
+        read_key
+        case $KEY in
+            up) ((cur = (cur + n - 1) % n)) ;;
+            down) ((cur = (cur + 1) % n)) ;;
+            enter | esc | cancel | eof) break ;;
+        esac
+        printf '\e[%dA' "$n"
+    done
+    # the question and the answer, in place of the options
+    printf '\e[%dA\r\e[J' $((n + 1))
+    if [[ $KEY == enter ]]; then line=${opts[cur]}; else line='(cancelled)'; fi
+    disp_width "$q $line"
+    if ((W <= cols)); then
+        printf '%s %s%s%s\n' "$q" "$C_NICK" "$line" "$C_OFF"
+    else
+        clip "$q" "$cols"; printf '%s\n' "$CLIPPED"
+        clip "  $line" "$cols"; printf '%s%s%s\n' "$C_NICK" "$CLIPPED" "$C_OFF"
+    fi
+    menu_restore
+    CHOICE=$cur
+    [[ $KEY == enter ]]
+}
+menu_restore() {
+    [[ -n $menu_stty ]] || return 0
+    printf '\e[?25h'
+    stty "$menu_stty"
+    menu_stty='' menu_int=0
+    trap 'exit 130' INT
+}
+
+cmd_uninstall() {
+    local cmd=uninstall bin dir dry rc s target
+    local -a shells
+    install_args "$@"
+    target=$bin/gpgnick
+    if ours_link "$dir/gpg"; then
+        if ((dry)); then tell "would remove $dir/gpg"; else rm -f -- "$dir/gpg" && tell "removed $dir/gpg"; fi
+        ((dry)) || rmdir -- "$dir" 2>/dev/null || true
+    elif [[ -e $dir/gpg || -L $dir/gpg ]]; then
+        say "uninstall: $dir/gpg is not gpgnick's; left as it is"
+    fi
+    if ((rc)); then
+        ((${#shells[@]})) || shells=(bash zsh fish)
+        for s in "${shells[@]}"; do rc_remove "$s" "$dry"; done
+    fi
+    if is_gpgnick "$target" || ours_link "$target"; then
+        if ((dry)); then tell "would remove $target"; else rm -f -- "$target" && tell "removed $target"; fi
+    elif [[ -e $target || -L $target ]]; then
+        say "uninstall: $target is not gpgnick; left as it is"
+    fi
+    uninstall_key "$dry"
+    if [[ -e $file ]]; then tell "kept $file, the nicknames; remove it yourself if they are not wanted"
+    elif [[ -e $pfile ]]; then tell "kept $pfile, the nicknames; remove it yourself if they are not wanted"
+    fi
+}
+
+# uninstall_key DRY: when the file's key is one gpgnick made (make_key), with nothing else to keep it for: the file
+# put in plain text, still signed with it, then the key moved out of the keyring into ~/gpgnick-key-KEYID.asc,
+# from which gpg --import brings it back (and the file's signature with it). gpg may ask for its passphrase, to sign
+# and to export it. Anything that fails leaves the key where it is.
+uninstall_key() {
+    local bak out
+    [[ -n $REAL ]] || return 0
+    LOADED_SUM=$(file_sum)
+    load_table 2>/dev/null || return 0
+    [[ -n $file_key && $SIG == good ]] && made_key "$file_key" || return 0
+    bak=$HOME/gpgnick-key-${file_key: -16}.asc
+    if (($1)); then
+        tell "would put the nicknames in plain text in $pfile, and move the key made for gpgnick out of the keyring into $bak"
+        return 0
+    fi
+    [[ ! -e $bak ]] || { say "$bak is there already; the key made for gpgnick is left in the keyring"; return 0; }
+    [[ -n ${GPG_TTY-} || ! -t 0 ]] || { GPG_TTY=$(tty) && export GPG_TTY; }
+    if [[ $mode != plain ]]; then
+        mode=plain
+        save_table || { say "$ERR; the key made for gpgnick is left in the keyring"; return 0; }
+        tell "put the nicknames in plain text in $pfile, signed with the key made for gpgnick"
+    fi
+    if ! out=$("$REAL" --armor --export-secret-keys -- "$file_key" 2>/dev/null) ||
+        [[ $out != *'-----BEGIN PGP PRIVATE KEY BLOCK-----'* ]]; then
+        say "gpg could not export the key made for gpgnick; it is left in the keyring"
+        return 0
+    fi
+    printf '%s\n' "$out" >"$bak" || { say "cannot write $bak; the key made for gpgnick is left in the keyring"; return 0; }
+    if ! "$REAL" --batch --yes --delete-secret-and-public-key -- "$file_key" 2>/dev/null; then
+        say "gpg could not take the key made for gpgnick out of the keyring; a copy is in $bak"
+        return 0
+    fi
+    tell "moved the key made for gpgnick, $file_key, out of the keyring into $bak"
+    tell "gpg --import $bak brings it back, and with it the signature of $pfile"
+}
+
+# made_key FPR: whether the key FPR is one gpgnick made (its first user ID as make_key writes it), its secret part here.
+made_key() {
+    local line
+    local -a f
+    while IFS= read -r line; do
+        [[ $line == uid:* ]] || continue
+        IFS=: read -r -a f <<<"$line"
+        [[ ${f[9]-} == 'gpgnick nicknames ('* ]]
+        return
+    done < <("$REAL" --batch --with-colons --list-secret-keys -- "$1" 2>/dev/null)
+    return 1
+}
+
+cmd_status() {
+    (($# == 0)) || { usage >&2; exit 2; }
+    local onpath v
+    self_path
+    echo "gpgnick $VERSION, bash $BASH_VERSION"
+    if [[ -n $REAL ]]; then
+        v=$("$REAL" --version 2>/dev/null) && v=${v%%"$nl"*}
+        echo "real gpg:    $REAL (${v:-cannot run it})"
+    else
+        echo "real gpg:    none found"
+    fi
+    onpath=$(type -P gpg) || onpath=''
+    if [[ -z $onpath ]]; then
+        echo "gpg on PATH: none"
+    elif is_gpgnick "$onpath"; then
+        echo "gpg on PATH: $onpath, the wrapper: gpg takes %NICK"
+    else
+        echo "gpg on PATH: $onpath, the real one: gpg does not take %NICK (see gpgnick install)"
+    fi
+    v=$(type -P gpgnick) || v=''
+    echo "gpgnick:     ${v:-not on PATH (gpgnick install puts it in $default_bindir)}"
+    if [[ ! -e $file && ! -e $pfile ]]; then
+        echo "file:        $file (not made yet)"
+        return
+    fi
+    [[ -n $REAL ]] || { echo "file:        $file"; return 0; }
+    if load_table; then
+        if [[ $mode == plain ]]; then echo "file:        $store (plain text)"; else echo "file:        $store (encrypted)"; fi
+        echo "key:         ${file_key:-none}"
+        if [[ $SIG == good ]]; then echo "signature:   good, by that key"; else echo "signature:   $SIG"; fi
+        echo "entries:     ${#T_ORDER[@]}, ${#NICK_TO_ID[@]} with a nickname"
+    else
+        echo "file:        $store"
+        echo "key:         (cannot read the file${WHY:+: $WHY})"
+    fi
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The editor.
+
+SELS=() sel=0 top=0 banner_n=0 list_h=1 iw=78 lw=77 resized=0 msg='' dirty=0 rows=24 cols=80 saved_stty='' on_screen=0
+
+# Colors: none when NO_COLOR is set or TERM is dumb (the editor runs on a terminal only). 256 of them when the terminal
+# says it has them, else the 8. An escape takes no columns, so text is measured, cut and padded before it is colored.
+if [[ -z ${NO_COLOR+x} && ${TERM-} != dumb ]]; then
+    if [[ ${TERM-} == *256color* || -n ${COLORTERM-} ]]; then
+        C_TITLE=$'\e[1;38;5;81m\e[48;5;236m' C_HDR=$'\e[1;38;5;75m' C_SEL=$'\e[48;5;25m\e[1;38;5;231m'
+        C_BAD=$'\e[38;5;203m' C_ERR=$'\e[1;38;5;203m' C_NICK=$'\e[38;5;114m' C_KEY=$'\e[1;38;5;222m'
+        C_WARN=$'\e[1;38;5;214m' C_DIM=$'\e[2m' C_OFF=$'\e[0m'
+        C_INFO=$'\e[22;38;5;255;48;5;24m' C_ICON=$'\e[1;38;5;153m' C_BOX=$'\e[38;5;240m'
+        C_WBAN=$'\e[22;38;5;16;48;5;220m' C_WICON=$'\e[1;38;5;16m'
+    else
+        C_TITLE=$'\e[1;36m' C_HDR=$'\e[1;34m' C_SEL=$'\e[44m\e[1;97m' C_BAD=$'\e[31m'
+        C_ERR=$'\e[1;31m' C_NICK=$'\e[32m' C_KEY=$'\e[1;33m' C_WARN=$'\e[1;33m' C_DIM=$'\e[2m'
+        C_OFF=$'\e[0m' C_INFO=$'\e[22;97;44m' C_ICON=$'\e[1;96m' C_BOX=$'\e[2m'
+        C_WBAN=$'\e[22;30;43m' C_WICON=$'\e[1;30m'
+    fi
+else
+    C_TITLE='' C_HDR='' C_SEL='' C_BAD='' C_ERR='' C_NICK='' C_KEY='' C_WARN='' C_DIM='' C_OFF='' C_INFO='' C_ICON='' C_BOX='' C_WBAN='' C_WICON=''
+fi
+
+# clip TEXT COLS: TEXT cut to at most COLS columns, never in the middle of a character, into CLIPPED, and the columns
+# that takes into W; disp_width TEXT: the columns all of TEXT takes, into W. A character is two columns when it is East
+# Asian wide or an emoji, else one: no wcwidth in a shell, but the code point's range is close enough for padding and
+# cutting. In a single-byte locale every byte is one column, as it should be.
+clip() {
+    local s=$1 max=$2
+    local chars=${#s}
+    local i v b1 b2 b3 len cp cw used=0
+    local LC_ALL=C
+    if ((${#s} == chars)); then
+        if ((chars > max)); then CLIPPED=${s:0:max} W=$max; else CLIPPED=$s W=$chars; fi
+        return
+    fi
+    CLIPPED=''
+    for ((i = 0; i < ${#s}; i++)); do
+        printf -v v '%d' "'${s:i:1}"
+        if ((v < 0x80)); then cw=1 len=1
+        elif ((v < 0xC0)); then continue
+        elif ((v < 0xE0)); then cw=1 len=2
+        else
+            printf -v b1 '%d' "'${s:i+1:1}"
+            printf -v b2 '%d' "'${s:i+2:1}"
+            if ((v < 0xF0)); then
+                len=3 cp=$(((v & 0x0F) << 12 | (b1 & 0x3F) << 6 | (b2 & 0x3F)))
+            else
+                printf -v b3 '%d' "'${s:i+3:1}"
+                len=4 cp=$(((v & 0x07) << 18 | (b1 & 0x3F) << 12 | (b2 & 0x3F) << 6 | (b3 & 0x3F)))
+            fi
+            cw=1
+            if ((cp >= 0x1100 && cp <= 0x115F || cp >= 0x2E80 && cp <= 0x303E || cp >= 0x3041 && cp <= 0x33FF ||
+                cp >= 0x3400 && cp <= 0x4DBF || cp >= 0x4E00 && cp <= 0x9FFF || cp >= 0xA000 && cp <= 0xA4CF ||
+                cp >= 0xAC00 && cp <= 0xD7A3 || cp >= 0xF900 && cp <= 0xFAFF || cp >= 0xFE30 && cp <= 0xFE4F ||
+                cp >= 0xFF00 && cp <= 0xFF60 || cp >= 0xFFE0 && cp <= 0xFFE6 || cp >= 0x1F300 && cp <= 0x1FAFF ||
+                cp >= 0x20000 && cp <= 0x3FFFD)); then
+                cw=2
+            fi
+        fi
+        ((used + cw <= max)) || break
+        CLIPPED+=${s:i:len}
+        ((used += cw, i += len - 1))
+    done
+    W=$used
+}
+disp_width() { clip "$1" 2147483647; }
+
+# LN_ROW and LN_PART: the list's lines, top to bottom: each row's own (part 0) and, with two-line rows, a key or
+# subkey's nickname and note under it (part 2), when it has either. LN_OF: each row's own line. Made again when the
+# rows change from one to two lines or back (lines_for), or a nickname or note changes (lines_for=''). Two lines when
+# the terminal is narrower than wide_cols: a key's line is 76 columns up to its nickname, then 14 for that and at
+# least 20 for the note.
+LN_ROW=() LN_PART=() LN_OF=() nlines=0 lines_for='' wide_cols=111
+build_lines() {
+    local i
+    LN_ROW=() LN_PART=() LN_OF=()
+    for ((i = 0; i < nrows; i++)); do
+        LN_OF[i]=${#LN_ROW[@]}
+        LN_ROW+=("$i") LN_PART+=(0)
+        [[ $1 == 1 && (${R_T[i]} == K || ${R_T[i]} == S) ]] || continue
+        row_id "$i"
+        [[ -n ${T_NICK[$ID]-}${T_NOTE[$ID]-} ]] || continue
+        LN_ROW+=("$i") LN_PART+=(2)
+    done
+    nlines=${#LN_ROW[@]} lines_for=$1
+}
+
+# R_CACHE and R_CW: each row's line as last cut for a width, and its columns; measuring UTF-8 a character at a time is
+# slow, and the rows do not change while moving. Cleared when a note or a nickname changes.
+declare -A R_CACHE=() R_CW=()
+
+# row_line I [PART]: row I (PART as for row_text) as one line cut to the list's width (lw: the inside of its box, but
+# for a space on the left), its columns into ROW_W, into LINE.
+row_line() {
+    local key="$1,${2-},$lw"
+    if [[ -n ${R_CACHE[$key]+x} ]]; then
+        LINE=${R_CACHE[$key]} ROW_W=${R_CW[$key]}
+        return
+    fi
+    row_text "$1" "${2-}"
+    disp_width "$LINE"
+    if ((W > lw)); then clip "$LINE" "$lw"; LINE=$CLIPPED; disp_width "$LINE"; fi
+    ROW_W=$W
+    R_CACHE[$key]=$LINE R_CW[$key]=$ROW_W
+}
+
+screen_on() {
+    DRAWN=() drawn_n=0 drawn_cols=0 drawn_rows=0
+    saved_stty=$(stty -g)
+    stty -echo
+    printf '\e[?1049h\e[?25l\e[?7l'
+    on_screen=1
+}
+screen_off() {
+    ((on_screen)) || return 0
+    printf '\e[?7h\e[?25h\e[?1049l'
+    [[ -z $saved_stty ]] || stty "$saved_stty"
+    on_screen=0
+}
+
+term_size() {
+    local s
+    s=$(stty size 2>/dev/null) || s=''
+    if [[ $s =~ ^([0-9]+)\ ([0-9]+)$ ]] && ((BASH_REMATCH[1] > 0 && BASH_REMATCH[2] > 0)); then
+        rows=${BASH_REMATCH[1]} cols=${BASH_REMATCH[2]}
+    else
+        rows=24 cols=80
+    fi
+}
+
+# FRAME: the lines of the current frame, built by draw; DRAWN: those last put on the screen, with their size. paint
+# writes only the lines that differ, each cleared first and then written from its start (not cleared after: with
+# autowrap off, a line as wide as the screen leaves the cursor on its last column, which that would erase), in one
+# synchronized output block (DECSET 2026) where the terminal knows it: the screen changes at once instead of line by
+# line, so no tearing or flicker. An empty FRAME line is a blank line of the list.
+FRAME=() DRAWN=() drawn_n=0 drawn_cols=0 drawn_rows=0
+
+paint() {
+    local i full=0
+    ((drawn_cols == cols && drawn_rows == rows)) || full=1
+    printf '\e[?2026h'
+    ((full)) && printf '\e[2J'
+    for ((i = 0; i < ${#FRAME[@]}; i++)); do
+        if ((full || i >= drawn_n)) || [[ ${FRAME[i]-} != "${DRAWN[i]-}" ]]; then
+            printf '\e[%d;1H\e[K%s' $((i + 1)) "${FRAME[i]-}"
+        fi
+    done
+    printf '\e[?2026l'
+    DRAWN=("${FRAME[@]}")
+    drawn_n=${#FRAME[@]} drawn_cols=$cols drawn_rows=$rows
+}
+
+# banner_box STYLE ICON_STYLE ICON LINE...: a box across the screen in STYLE, the LINEs in it, ICON (in the first) in
+# ICON_STYLE, onto FRAME.
+banner_box() {
+    local style=$1 istyle=$2 icon=$3 i line pad rule
+    shift 3
+    printf -v rule '%*s' "$iw" ''
+    FRAME+=("${style}┌${rule// /─}┐${C_OFF}")
+    for ((i = 1; i <= $#; i++)); do
+        clip "${!i}" "$iw"; line=$CLIPPED
+        pad=$((iw - W)); ((pad > 0)) || pad=0
+        printf -v pad '%*s' "$pad" ''
+        ((i > 1)) || line=${line/"$icon"/${istyle}${icon}${style}}
+        FRAME+=("${style}│${line}${pad}│${C_OFF}")
+    done
+    FRAME+=("${style}└${rule// /─}┘${C_OFF}")
+}
+
+# wrap_words TEXT COLS: TEXT in lines of at most COLS columns, broken between words, into WRAPPED (a word longer than
+# that is cut later, by clip).
+wrap_words() {
+    local word line=''
+    local -a words
+    WRAPPED=()
+    IFS=' ' read -r -a words <<<"$1"
+    for word in "${words[@]}"; do
+        if [[ -z $line ]]; then line=$word; continue; fi
+        disp_width "$line $word"
+        if ((W <= $2)); then line+=" $word"; else WRAPPED+=("$line"); line=$word; fi
+    done
+    [[ -z $line ]] || WRAPPED+=("$line")
+}
+
+# boxed TEXT W [STYLE]: TEXT, W columns of it, between the sides of a box as wide as the screen, padded to its inside
+# (iw) in STYLE, into BOXED; box_rule LEFT RIGHT: a box's top or bottom, into BOXED.
+boxed() {
+    local pad=$((iw - $2))
+    ((pad > 0)) || pad=0
+    printf -v pad '%*s' "$pad" ''
+    BOXED="${C_BOX}│${C_OFF}${3-}$1${3-}${pad}${C_OFF}${C_BOX}│${C_OFF}"
+}
+box_rule() {
+    local rule
+    printf -v rule '%*s' "$iw" ''
+    BOXED="${C_BOX}$1${rule// /─}$2${C_OFF}"
+}
+
+draw() {
+    local listh i j cur curl curend two line pad id prim base nick restore mark lstart lnote rule ROW_W
+    local part
+    local -a banner warnb parts foot keys colh
+    term_size
+    iw=$((cols > 2 ? cols - 2 : 1)) lw=$((cols > 3 ? cols - 3 : 1))
+    # the banner at the top, in a box, as long as the terminal has room for it and a few keys: which gpgnick is
+    # running, where it is, and which one is here, each on the line before as long as it fits there, else on a line of
+    # its own (where it is, when not even that fits, left out)
+    banner=()
+    if [[ -n $HERE_RUN ]] && ((rows >= 16)); then
+        line=" ℹ  $HERE_RUN" parts=("$HERE_WHERE," "$HERE_NOT")
+        disp_width "    ${parts[0]}"
+        ((W <= iw)) || line+=, parts=("$HERE_NOT")
+        for part in "${parts[@]}"; do
+            disp_width "$line $part"
+            if ((W <= iw)); then line+=" $part"; else banner+=("$line"); line="    $part"; fi
+        done
+        banner+=("$line")
+    fi
+    # the warning at the very top, in yellow, when the file cannot be trusted: why, and what that means, in words
+    # wrapped to the box
+    warnb=()
+    if [[ $SIG != good ]] && ((rows >= 12)); then
+        wrap_words "$store cannot be trusted: $SIG. gpg is given no nickname from it until it is signed again: check \
+what is in it, then gpgnick key signs it." $((iw - 4))
+        for ((i = 0; i < ${#WRAPPED[@]}; i++)); do
+            if ((i)); then warnb+=("    ${WRAPPED[i]}"); else warnb+=(" ⚠  ${WRAPPED[i]}"); fi
+        done
+    fi
+    banner_n=0
+    ((${#banner[@]} == 0)) || banner_n=$((${#banner[@]} + 2))
+    ((${#warnb[@]} == 0)) || banner_n=$((banner_n + ${#warnb[@]} + 2))
+    # the details, in a box: the selected key's fingerprint and first user ID (on two lines when one does not have room
+    # for both), and its note or a message; under it the keys, in fewer words when the terminal is narrow
+    cur=${SELS[sel]}
+    row_id "$cur"; id=$ID
+    prim=${R_PRIM[cur]}
+    box_rule ┌ ┐; foot=("$BOXED")
+    line=" $id  ${UID1[$prim]-}"
+    disp_width "$line"
+    if ((W > iw)); then
+        clip " $id" "$iw"; boxed "$CLIPPED" "$W" "$C_DIM"; foot+=("$BOXED")
+        line=" ${UID1[$prim]-}"
+    fi
+    clip "$line" "$iw"; boxed "$CLIPPED" "$W" "$C_DIM"; foot+=("$BOXED")
+    if [[ -n $msg ]]; then
+        wrap_words "$msg" $((iw - 1))
+        for ((i = 0; i < ${#WRAPPED[@]} - 1; i++)); do
+            clip " ${WRAPPED[i]}" "$iw"; boxed "$CLIPPED" "$W" "$C_ERR"; foot+=("$BOXED")
+        done
+        clip " ${WRAPPED[i]-}" "$iw"; boxed "$CLIPPED" "$W" "$C_ERR"
+    else
+        line=" note: ${T_NOTE[$id]-}"
+        line=${line//[[:cntrl:]]/?}
+        clip "$line" "$iw"; line=$CLIPPED
+        lnote=' note: '
+        [[ -z $C_DIM ]] || line=${line/"$lnote"/${C_DIM}${lnote}${C_OFF}}
+        boxed "$line" "$W"
+    fi
+    foot+=("$BOXED")
+    box_rule └ ┘; foot+=("$BOXED")
+    line='  Up/Down move   Left nickname   Right note   Enter save and quit   Esc quit without saving'
+    keys=('Up/Down' Left Right Enter Esc)
+    disp_width "$line"
+    if ((W > cols)); then line='  ↑↓ move  ← nick  → note  Enter save  Esc quit' keys=('↑↓' '←' '→' Enter Esc); fi
+    clip "$line" "$cols"; line=$CLIPPED
+    if [[ -n $C_KEY ]]; then
+        for lstart in "${keys[@]}"; do
+            line=${line/"$lstart"/${C_KEY}${lstart}${C_OFF}${C_DIM}}
+        done
+    fi
+    foot+=("${C_DIM}${line}${C_OFF}")
+    # the list, in a box, in what is left: a key's nickname and note on a line of their own when the box is too
+    # narrow for them after the rest. The labels over the columns stay at the top of the box, one line or, as for a
+    # row, two, as long as the list keeps two lines besides: listh is what is left for the list itself.
+    two=0
+    ((lw >= wide_cols)) || two=1
+    if ((two)); then head_text 1; colh=("$LINE"); head_text 2; colh+=("$LINE"); else head_text; colh=("$LINE"); fi
+    listh=$((rows - 1 - banner_n - 2 - ${#foot[@]}))
+    if ((listh >= ${#colh[@]} + 2)); then listh=$((listh - ${#colh[@]})); else colh=(); fi
+    ((listh > 0)) || listh=1
+    list_h=$listh
+    [[ $lines_for == "$two" ]] || build_lines "$two"
+    curl=${LN_OF[cur]} curend=${LN_OF[cur]}
+    ((curl + 1 < nlines && LN_PART[curl + 1] == 2)) && curend=$((curl + 1))
+    ((curl >= top)) || top=$curl
+    # keep the group's heading in view when the first key is selected
+    ((top > 0 && curl - 1 <= top)) && [[ ${R_T[LN_ROW[curl - 1]]} == H ]] && top=$((curl - 1))
+    ((curend < top + listh)) || top=$((curend - listh + 1))
+    ((curl >= top)) || top=$curl    # with no room for both, the key's own line
+    FRAME=()
+    ((${#warnb[@]} == 0)) || banner_box "$C_WBAN" "$C_WICON" ⚠ "${warnb[@]}"
+    ((${#banner[@]} == 0)) || banner_box "$C_INFO" "$C_ICON" ℹ "${banner[@]}"
+    line="gpgnick  $store"
+    mark=''
+    ((dirty == 0)) || { mark="  [$dirty unsaved]"; line+=$mark; }
+    clip "$line" "$cols"; line=$CLIPPED
+    disp_width "$line"; pad=$((cols - W)); ((pad > 0)) || pad=0
+    [[ -z $mark ]] || line=${line/"$mark"/${C_WARN}${mark}${C_TITLE}}
+    [[ $SIG == good ]] || line=${line/"$store"/${C_WARN}${store}${C_TITLE}}
+    printf -v pad '%*s' "$pad" ''
+    FRAME+=("${C_TITLE}${line}${pad}${C_OFF}")
+    box_rule ┌ ┐; FRAME+=("$BOXED")
+    for line in ${colh[@]+"${colh[@]}"}; do
+        clip "$line" "$lw"
+        boxed " ${C_DIM}$CLIPPED" $((W + 1)) "$C_DIM"
+        FRAME+=("$BOXED")
+    done
+    for ((j = top; j < top + listh; j++)); do
+        if ((j >= nlines)); then boxed '' 0; FRAME+=("$BOXED"); continue; fi
+        i=${LN_ROW[j]} part=''
+        if ((LN_PART[j] == 2)); then part=2; elif ((two)); then part=1; fi
+        row_line "$i" "$part"
+        line=$LINE
+        base=''
+        case ${R_T[i]} in
+            H) base=$C_HDR ;;
+            F) base=$C_DIM ;;
+            U)
+                case ${R_VAL[i]} in r | e | i) base=$C_BAD ;; *) base=$C_DIM ;; esac
+                ;;
+            K | S)
+                case ${R_VAL[i]} in r | e | i) base=$C_BAD ;; d) base=$C_DIM ;; esac
+                ;;
+        esac
+        [[ ${R_T[i]} != K && ${R_T[i]} != S ]] || row_id "$i"
+        if ((i == cur)); then
+            ((lw < 3 || LN_PART[j] == 2)) || line="» ${line:2}"
+            base=$C_SEL
+        fi
+        if [[ -n $C_NICK && (${R_T[i]} == K || ${R_T[i]} == S) ]]; then
+            nick=${T_NICK[$ID]-}
+            if [[ -n $nick ]]; then
+                restore=$'\e[39m'"$base"
+                line=${line/"%$nick"/${C_NICK}%$nick${restore}}
+            fi
+        fi
+        boxed " ${base}$line" $((ROW_W + 1)) "$base"
+        FRAME+=("$BOXED")
+    done
+    box_rule └ ┘; FRAME+=("$BOXED")
+    FRAME+=("${foot[@]}")
+    paint
+}
+
+# read_key: the next key, into KEY: up down left right home end pgup pgdn enter esc other, or eof.
+read_key() {
+    local c c1 rest c2
+    KEY=other
+    # bash runs the WINCH trap only once read returns: read waits a little at a time, and draws again in between when
+    # the terminal changed size
+    while :; do
+        IFS= read -rsn1 -t 0.3 c && break
+        (($? > 128)) || { KEY=eof; return; }
+        if ((menu_int)); then KEY=cancel; return; fi
+        if ((resized)); then resized=0; draw; fi
+    done
+    case $c in
+        $'\e')
+            if IFS= read -rsn1 -t 0.05 c1; then
+                if [[ $c1 == '[' || $c1 == O ]]; then
+                    rest=''
+                    while IFS= read -rsn1 -t 0.05 c2; do
+                        rest+=$c2
+                        [[ $c2 =~ [A-Za-z~] ]] && break
+                    done
+                    case $rest in
+                        A) KEY=up ;; B) KEY=down ;; C) KEY=right ;; D) KEY=left ;;
+                        H | 1~ | 7~) KEY=home ;; F | 4~ | 8~) KEY=end ;; 5~) KEY=pgup ;; 6~) KEY=pgdn ;;
+                    esac
+                fi
+            else
+                KEY=esc
+            fi
+            ;;
+        '' | $'\r') KEY=enter ;;
+        k) KEY=up ;;
+        j) KEY=down ;;
+    esac
+}
+
+# edit_field PROMPT VALUE: a line at the bottom, VALUE filled in, edited with readline; the result into EDITED.
+# Status 1 when it was left with Esc, Ctrl-C or Ctrl-D.
+edit_field() {
+    local v rc
+    edit_cancel=0
+    printf '\e[%d;1H\e[K\e[?25h\e[?7h' "$rows"
+    stty "$saved_stty"
+    trap 'edit_cancel=1' INT
+    # In a subshell, which Ctrl-C ends at once (a trapped SIGINT would only restart readline's line). It draws on the
+    # terminal and hands the line back on fd 3. Esc gets a binding of its own: readline makes it a prefix key, so on
+    # its own it would wait for another key; exiting the subshell ends the line at once, as Ctrl-C does.
+    v=$( (bind 'set keyseq-timeout 200' 2>/dev/null
+           bind -x '"\e": "exit 1"' 2>/dev/null
+           IFS= read -r -e -i "$2" -p "$1" v && printf '%s' "$v" >&3) 3>&1 >/dev/tty)
+    rc=$?
+    trap 'screen_off; exit 130' INT
+    stty -echo
+    printf '\e[?7l\e[?25l'
+    drawn_n=0
+    ((rc == 0 && !edit_cancel)) || return 1
+    EDITED=$v
+}
+
+# ask_yes PROMPT: one key; status 0 for y or Y.
+ask_yes() {
+    local c
+    printf '\e[%d;1H\e[K\e[1m%s\e[0m' "$rows" "$1"
+    IFS= read -rsn1 c
+    drawn_n=0
+    [[ $c == y || $c == Y ]]
+}
+
+move() {
+    local n=${#SELS[@]} to=$1
+    ((to < 0)) && to=0
+    ((to >= n)) && to=$((n - 1))
+    sel=$to
+}
+
+cmd_edit() {
+    (($# == 0)) || { usage >&2; exit 2; }
+    [[ -t 0 && -t 1 ]] || die "the editor needs a terminal; gpgnick list and gpgnick set work without one"
+    load_all ask
+    local i id page
+    for ((i = 0; i < nrows; i++)); do
+        [[ ${R_T[i]} == K || ${R_T[i]} == S ]] && SELS+=("$i")
+    done
+    ((${#SELS[@]})) || die "no keys in this keyring"
+    msg=$UNLOCKED
+    trap 'screen_off; exit 130' INT TERM HUP
+    trap 'resized=1' WINCH
+    screen_on
+    while :; do
+        draw
+        read_key
+        msg=''
+        page=$(((list_h - 2) / (lines_for + 1) > 1 ? (list_h - 2) / (lines_for + 1) : 1))
+        case $KEY in
+            up) move $((sel - 1)) ;;
+            down) move $((sel + 1)) ;;
+            pgup) move $((sel - page)) ;;
+            pgdn) move $((sel + page)) ;;
+            home) move 0 ;;
+            end) move $((${#SELS[@]} - 1)) ;;
+            left | right)
+                row_id "${SELS[sel]}"; id=$ID
+                if [[ $KEY == right ]]; then
+                    if edit_field "Note for ${R_KEYID[SELS[sel]]}: " "${T_NOTE[$id]-}" &&
+                        [[ ${EDITED//[[:cntrl:]]/} != "${T_NOTE[$id]-}" ]]; then
+                        set_note "$id" "$EDITED"; dirty=$((dirty + 1)); R_CACHE=() R_CW=() lines_for=
+                    fi
+                else
+                    if edit_field "Nickname for ${R_KEYID[SELS[sel]]}: %" "${T_NICK[$id]-}"; then
+                        trim "$EDITED"; EDITED=${TRIMMED#%}
+                        if [[ $EDITED != "${T_NICK[$id]-}" ]]; then
+                            if set_nick "$id" "$EDITED"; then dirty=$((dirty + 1)); R_CACHE=() R_CW=() lines_for=; else msg=$ERR; fi
+                        fi
+                    fi
+                fi
+                ;;
+            enter)
+                if ((dirty == 0)); then break; fi
+                # off the screen while gpg signs: it may ask for the passphrase on this terminal; with no key chosen
+                # for the file yet, choosing one, as gpgnick key does, saves it
+                screen_off
+                if [[ -z $file_key ]]; then
+                    choose_key && return 0
+                    screen_on
+                    msg="not saved: no key chosen for the file"
+                    continue
+                fi
+                if save_table; then
+                    tell "saved $store"
+                    return 0
+                fi
+                screen_on
+                msg="not saved: $ERR"
+                ;;
+            eof) break ;;
+            esc)
+                ((dirty == 0)) && break
+                ask_yes "Quit and lose $dirty unsaved change(s)? [y/N] " && break
+                ;;
+        esac
+    done
+    screen_off
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The wrapper.
+
+wrapper() {
+    local a n pre id k end=0 ok=1
+    local -a out=() fix=() fixid=()
+    if ! load_table; then
+        say "cannot read $store${WHY:+ ($WHY)}; %NICK arguments go to gpg as they are"
+        ok=0
+    elif [[ $SIG != good ]]; then
+        say "$store cannot be trusted: $SIG; %NICK arguments go to gpg as they are"
+        ok=0
+    fi
+    for a in "$@"; do
+        if ((!end && ok)); then
+            n=''
+            case $a in
+                --) end=1 ;;
+                %?*) n=${a#%} pre='' ;;
+                --*=%?*) n=${a#*=%} pre=${a%%=*}= ;;
+                -[ruR]%?*) n=${a:3} pre=${a:0:2} ;;
+            esac
+            if [[ -n $n ]]; then
+                if [[ -n ${NICK_TO_ID[$n]+x} ]]; then
+                    id=${NICK_TO_ID[$n]} a=$pre${NICK_TO_ID[$n]}
+                    [[ $id == *! ]] || { fix+=("${#out[@]}"); fixid+=("$id"); }
+                elif [[ -t 2 ]]; then
+                    say "no key has the nickname $n; $a goes to gpg as it is"
+                fi
+            fi
+        fi
+        out+=("$a")
+    done
+    if ((${#fix[@]})); then
+        mark_subkeys "${fixid[@]}"
+        for k in "${!fix[@]}"; do [[ -z ${IS_SUB[${fixid[k]}]+x} ]] || out[fix[k]]+='!'; done
+    fi
+    umask "$user_umask"
+    exec "$REAL" ${out[@]+"${out[@]}"}
+}
+
+manager() {
+    local cmd=${1-edit}
+    here_note
+    (($# == 0)) || shift
+    trap 'unlock; screen_off; menu_restore; temp_home_gone' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    case $cmd in
+        edit) cmd_edit "$@" ;;
+        list) cmd_list "$@" ;;
+        set) cmd_set "$@" ;;
+        resolve) cmd_resolve "$@" ;;
+        key) cmd_key "$@" ;;
+        install) cmd_install "$@" ;;
+        uninstall) cmd_uninstall "$@" ;;
+        status) cmd_status "$@" ;;
+        version | --version) echo "gpgnick $VERSION" ;;
+        help | -h | --help) usage ;;
+        *) usage >&2; exit 2 ;;
+    esac
+}
+
+case $invoked in
+    gpg | gpg2)
+        if [[ ${1-} == --nick || ${1-} == --nickname ]]; then
+            shift
+            manager "$@"
+        else
+            need_gpg
+            wrapper "$@"
+        fi
+        ;;
+    *) manager "$@" ;;
+esac
