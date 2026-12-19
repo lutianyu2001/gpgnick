@@ -14,6 +14,10 @@ T=$(mktemp -d /tmp/gpgnick-test.XXXXXX)
 T=$(cd "$T" && pwd -P)
 export GNUPGHOME="$T/g" GPGNICK_FILE="$T/nicks.gpg"
 unset GPGNICK_GPG
+# the real gpg first on PATH: a directory whose gpg is an installed gpgnick is left out
+p=; set -f; IFS=:
+for d in $PATH; do grep -qs gpgnick "$d/gpg" || p=${p:+$p:}$d; done
+unset IFS; set +f; PATH=$p; export PATH
 # never a passphrase window on the desktop: what asks for one here asks on the terminal, or fails
 unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
 cleanup() {
@@ -1101,7 +1105,7 @@ if script --version 2>/dev/null | grep -q util-linux; then
         "$(GNUPGHOME=$T/g4 gpg -K --with-colons "$fp" 2>/dev/null | awk -F: '$1=="sec"{print $7 "::" $12 ":"}')"
     lacks "list: the key made for gpgnick is not listed" "gpgnick nicknames (" \
         "$(GNUPGHOME=$T/g4 GPGNICK_FILE=$T/k.gpg "$N" list 2>&1)"
-    lacks "list: nor its key ID" "${fp: -16}" "$(GNUPGHOME=$T/g4 GPGNICK_FILE=$T/k.gpg "$N" list 2>&1)"
+    lacks "list: nor its key ID" "$(printf %s "$fp" | tail -c 16)" "$(GNUPGHOME=$T/g4 GPGNICK_FILE=$T/k.gpg "$N" list 2>&1)"
     # gpgnick key on a terminal: the same choice; to plain text, asked once more (No is marked)
     GPGNICK_FILE=$T/r.gpg "$N" key "$A" >/dev/null 2>&1 </dev/null
     { sleep 2; k '\033[B'; k '\r'; sleep 0.5; k '\033[A'; k '\r'; k '\r'; sleep 3; } |
