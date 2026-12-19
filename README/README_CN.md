@@ -67,7 +67,7 @@ gpgnick 是一个脚本，有两种身份：
 2. 安装。它会把 gpgnick 复制到 `~/.local/bin`，把 `~/.local/share/gpgnick/bin/gpg` 做成指向这份副本的链接，并在 `~/.bashrc`（macOS：`~/.bash_profile`）、`~/.zshrc` 和 `~/.config/fish/conf.d/gpgnick.fish` 里写一段配置，把链接所在的目录放到 `PATH` 最前面：
 
    ```bash
-   bin/gpgnick install --dry-run   # 先看会做什么
+   bin/gpgnick install --dry-run   # see what it would do
    bin/gpgnick install
    ```
 
