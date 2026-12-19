@@ -36,6 +36,40 @@ gpgnick is one script with two roles:
 - Run as `gpgnick` (or `gpg --nick`, `gpg --nickname`), it is a terminal editor and a set of commands for the nicknames and notes.
 - Run as `gpg` or `gpg2` (a symbolic link of that name placed ahead of the real gpg on `PATH` by `gpgnick install`), it is a wrapper: each `%NICK` argument becomes the ID of the key it names, and everything is handed to the real gpg.
 
+The editor at 78 columns, the narrowest that shows every column whole:
+
+```text
+gpgnick  /home/alice/.local/share/gpgnick/nicks.gpg
+┌────────────────────────────────────────────────────────────────────────────┐
+│   Type  Algorithm Key ID            Created     Expires     Usage  Status  │
+│           Nickname       Note                                              │
+│ Secret keys (2)                                                            │
+│   sec   ed25519   9FF99B54CC15699D  2026-12-19  2028-12-18  [C]            │
+│           F2B16CC02EE6E1E8ED84FCA39FF99B54CC15699D                         │
+│           uid  [ultimate] Alice Example <alice@example.org>                │
+│     ssb ed25519   100496AD0AC86C27  2026-12-19  2028-12-18  [S]            │
+│     ssb cv25519   BDBB5C54CB4C3C75  2026-12-19  2028-12-18  [E]            │
+│           %backup        offline backups                                   │
+│ » sec   ed25519   0186074BBF486E06  2026-12-19  2028-12-18  [SC]           │
+│           %work          signs commits                                     │
+│           46921B3DDB869A9211E5F2090186074BBF486E06                         │
+│           uid  [ultimate] Alice Example (laptop) <alice@example.org>       │
+│     ssb cv25519   DCD444563CBA0E7D  2026-12-19  never       [E]            │
+│ Public keys only (1)                                                       │
+│   pub   ed25519   869331DCD59AA844  2026-12-19  2028-12-18  [SC]           │
+│           %bob           reviews releases                                  │
+│           DC85C25AF218108D44B37967869331DCD59AA844                         │
+│           uid  [unknown] Bob Example <bob@example.org>                     │
+│     sub cv25519   F43291221CD06144  2026-12-19  never       [E]            │
+└────────────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────┐
+│ 46921B3DDB869A9211E5F2090186074BBF486E06                                   │
+│ Alice Example (laptop) <alice@example.org>                                 │
+│ note: signs commits                                                        │
+└────────────────────────────────────────────────────────────────────────────┘
+  ↑↓ move  ← nick  → note  Enter save  Esc quit
+```
+
 The nicknames live in one file, signed with a key you choose, so that only its owner can have written it. A file that is not signed by its key is not used to replace `%NICK`.
 
 ## Features
