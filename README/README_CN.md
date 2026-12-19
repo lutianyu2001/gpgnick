@@ -33,44 +33,39 @@ gpg --edit-key %backup
 
 gpgnick 是一个脚本，承担两种角色：
 
-- 以 `gpgnick`（或 `gpg --nick`、`gpg --nickname`）运行时，它是一个终端编辑器，也是一组用于管理昵称和备注的命令。
-- 以 `gpg` 或 `gpg2` 运行时，它是 wrapper：`gpgnick install` 会把同名的符号链接放到 `PATH` 中真正的 gpg 之前。此时每个 `%NICK` 参数都会变成它所指向的密钥的 ID，随后所有内容都交给真正的 gpg。
+- 以 `gpgnick` 运行时（或通过 `gpg --nick`、`gpg --nickname` 启动），它是用于管理昵称和备注的终端编辑器，并提供一组命令。
+- 以 `gpg` 或 `gpg2` 运行时，它是 wrapper：`gpgnick install` 会在 `PATH` 中把 `gpg` 或 `gpg2` 的同名符号链接放到真正的 gpg 之前。每个 `%NICK` 参数都会替换成该昵称所指密钥的 ID，随后所有内容都交给真正的 gpg。
 
-编辑器在 78 列（能完整显示每一列的最窄宽度）下的显示效果如下：
+编辑器在 93 列下的样子（这是每把密钥都能排在一行的最窄宽度）：
 
 ```text
 gpgnick  /home/alice/.local/share/gpgnick/nicks.gpg
-┌────────────────────────────────────────────────────────────────────────────┐
-│   Type  Algorithm Key ID            Created     Expires     Usage  Status  │
-│           Nickname       Note                                              │
-│ Secret keys (2)                                                            │
-│   sec   ed25519   9FF99B54CC15699D  2026-12-19  2028-12-18  [C]            │
-│           F2B16CC02EE6E1E8ED84FCA39FF99B54CC15699D                         │
-│           uid  [ultimate] Alice Example <alice@example.org>                │
-│     ssb ed25519   100496AD0AC86C27  2026-12-19  2028-12-18  [S]            │
-│     ssb cv25519   BDBB5C54CB4C3C75  2026-12-19  2028-12-18  [E]            │
-│           %backup        offline backups                                   │
-│ » sec   ed25519   0186074BBF486E06  2026-12-19  2028-12-18  [SC]           │
-│           %work          signs commits                                     │
-│           46921B3DDB869A9211E5F2090186074BBF486E06                         │
-│           uid  [ultimate] Alice Example (laptop) <alice@example.org>       │
-│     ssb cv25519   DCD444563CBA0E7D  2026-12-19  never       [E]            │
-│ Public keys only (1)                                                       │
-│   pub   ed25519   869331DCD59AA844  2026-12-19  2028-12-18  [SC]           │
-│           %bob           reviews releases                                  │
-│           DC85C25AF218108D44B37967869331DCD59AA844                         │
-│           uid  [unknown] Bob Example <bob@example.org>                     │
-│     sub cv25519   F43291221CD06144  2026-12-19  never       [E]            │
-└────────────────────────────────────────────────────────────────────────────┘
-┌────────────────────────────────────────────────────────────────────────────┐
-│ 46921B3DDB869A9211E5F2090186074BBF486E06                                   │
-│ Alice Example (laptop) <alice@example.org>                                 │
-│ note: signs commits                                                        │
-└────────────────────────────────────────────────────────────────────────────┘
-  ↑↓ move  ← nick  → note  Enter save  Esc quit
+┌───────────────────────────────────────────────────────────────────────────────────────────┐
+│   Type  Algorithm Key ID            Expires     Usage  Nickname       Note                │
+│ Secret keys (2)                                                                           │
+│   sec   ed25519   9FF99B54CC15699D  2028-12-18  [C]                                       │
+│           F2B16CC02EE6E1E8ED84FCA39FF99B54CC15699D                                        │
+│           uid  [ultimate] Alice Example <alice@example.org>                               │
+│     ssb ed25519   100496AD0AC86C27  2028-12-18  [S]                                       │
+│     ssb cv25519   BDBB5C54CB4C3C75  2028-12-18  [E]    %backup        offline backups     │
+│ » sec   ed25519   0186074BBF486E06  2028-12-18  [SC]   %work          signs commits       │
+│           46921B3DDB869A9211E5F2090186074BBF486E06                                        │
+│           uid  [ultimate] Alice Example (laptop) <alice@example.org>                      │
+│     ssb cv25519   DCD444563CBA0E7D  never       [E]                                       │
+│ Public keys only (1)                                                                      │
+│   pub   ed25519   869331DCD59AA844  2028-12-18  [SC]   %bob           reviews releases    │
+│           DC85C25AF218108D44B37967869331DCD59AA844                                        │
+│           uid  [unknown] Bob Example <bob@example.org>                                    │
+│     sub cv25519   F43291221CD06144  never       [E]                                       │
+└───────────────────────────────────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────────────────────────────────┐
+│ 46921B3DDB869A9211E5F2090186074BBF486E06  Alice Example (laptop) <alice@example.org>      │
+│ note: signs commits                                                                       │
+└───────────────────────────────────────────────────────────────────────────────────────────┘
+  Up/Down move   Left nickname   Right note   Enter save and quit   Esc quit without saving
 ```
 
-昵称都存放在同一个文件中，该文件由你选定的一把密钥签名，因此只有该密钥的所有者才能写入。没有用其密钥签名的文件不会用于替换 `%NICK`。
+所有昵称都保存在同一个文件中，该文件由你选定的密钥签名，因此只有这把密钥的所有者才能写入。不是由对应密钥签名的文件不会用于替换 `%NICK`。
 
 ## 功能特性
 
