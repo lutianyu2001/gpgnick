@@ -610,13 +610,19 @@ rename_entry() {
     [[ -z ${T_NICK[$new]} ]] || NICK_TO_ID[${T_NICK[$new]}]=$new
 }
 
-# key_cols T KIND ALGO KEYID CREATED EXPIRES CAPS STATUS NICK NOTE: a line of a key's columns, into LINE, without
-# trailing spaces: KIND indented as a primary key's (T is K) or as a subkey's. nick_cols NICK NOTE: the last two on a
-# line of their own. The widths are here alone, for each row (row_text) and the labels over them (head_text), so that
-# the two cannot drift apart.
+# key_cols T KIND ALGO KEYID CREATED EXPIRES CAPS NICK NOTE: a line of a key's columns, into LINE, without trailing
+# spaces: KIND indented as a primary key's (T is K) or as a subkey's; EXPIRES the date, or why the key cannot be used
+# (revoked, expired, disabled, invalid). CREATED is left out, column and all, while no_created is 1 (the editor, when
+# the terminal is too narrow for it). nick_cols NICK NOTE: the last two on a line of their own. The widths are here
+# alone, for each row (row_text) and the labels over them (head_text), so that the two cannot drift apart.
+no_created=0
 key_cols() {
     if [[ $1 == K ]]; then printf -v LINE '  %-6s' "$2"; else printf -v LINE '    %-4s' "$2"; fi
-    printf -v LINE '%s%-9s %-16s  %-10s  %-10s  %-6s %-8s %-14s %s' "$LINE" "${@:3}"
+    if ((no_created)); then
+        printf -v LINE '%s%-9s %-16s  %-10s  %-6s %-14s %s' "$LINE" "$3" "$4" "$6" "$7" "$8" "$9"
+    else
+        printf -v LINE '%s%-9s %-16s  %-10s  %-10s  %-6s %-14s %s' "$LINE" "${@:3}"
+    fi
     LINE=${LINE%"${LINE##*[! ]}"}
 }
 nick_cols() {
@@ -628,16 +634,16 @@ nick_cols() {
 # its nickname and note, 2 over those alone.
 head_text() {
     case ${1-} in
-        1) key_cols K Type Algorithm 'Key ID' Created Expires Usage Status '' '' ;;
+        1) key_cols K Type Algorithm 'Key ID' Created Expires Usage '' '' ;;
         2) nick_cols Nickname Note ;;
-        *) key_cols K Type Algorithm 'Key ID' Created Expires Usage Status Nickname Note ;;
+        *) key_cols K Type Algorithm 'Key ID' Created Expires Usage Nickname Note ;;
     esac
 }
 
 # row_text I [PART]: the row as one line of text, into LINE. For a key or subkey, PART 1 is its line without its
 # nickname and note, and PART 2 those alone, for the editor's two-line rows.
 row_text() {
-    local i=$1 part=${2-} nick note st=''
+    local i=$1 part=${2-} nick note exp
     case ${R_T[i]} in
         H) LINE=${R_TXT[i]} ;;
         K | S)
@@ -646,9 +652,10 @@ row_text() {
             nick=${nick//[[:cntrl:]]/?} note=${note//[[:cntrl:]]/?}
             if [[ $part == 2 ]]; then nick_cols "${nick:+%$nick}" "$note"; return; fi
             [[ $part != 1 ]] || nick='' note=''
-            case ${R_VAL[i]} in r) st=revoked ;; e) st=expired ;; d) st=disabled ;; i) st=invalid ;; esac
-            key_cols "${R_T[i]}" "${R_KIND[i]}" "${R_ALGO[i]}" "${R_KEYID[i]}" "${R_CRE[i]}" "${R_EXP[i]}" \
-                "[${R_CAPS[i]}]" "$st" "${nick:+%$nick}" "$note"
+            exp=${R_EXP[i]}
+            case ${R_VAL[i]} in r) exp=revoked ;; e) exp=expired ;; d) exp=disabled ;; i) exp=invalid ;; esac
+            key_cols "${R_T[i]}" "${R_KIND[i]}" "${R_ALGO[i]}" "${R_KEYID[i]}" "${R_CRE[i]}" "$exp" \
+                "[${R_CAPS[i]}]" "${nick:+%$nick}" "$note"
             ;;
         F) printf -v LINE '          %s' "${R_FPR[i]}" ;;
         U) validity_word "${R_VAL[i]}"; printf -v LINE '          uid  [%s] %s' "$VW" "${R_TXT[i]}" ;;
@@ -2019,10 +2026,11 @@ disp_width() { clip "$1" 2147483647; }
 
 # LN_ROW and LN_PART: the list's lines, top to bottom: each row's own (part 0) and, with two-line rows, a key or
 # subkey's nickname and note under it (part 2), when it has either. LN_OF: each row's own line. Made again when the
-# rows change from one to two lines or back (lines_for), or a nickname or note changes (lines_for=''). Two lines when
-# the terminal is narrower than wide_cols: a key's line is 76 columns up to its nickname, then 14 for that and at
-# least 20 for the note.
-LN_ROW=() LN_PART=() LN_OF=() nlines=0 lines_for='' wide_cols=111
+# rows change from one to two lines or back (lines_for), or a nickname or note changes (lines_for=''). A key's line is
+# 67 columns up to its nickname (55 without Created), then 15 for that and at least 20 for the note: wide_cols for all
+# of it on one line, wide_cols - cre_cols when Created is left out, and on two lines key_cols_w for the key's own line
+# with Created.
+LN_ROW=() LN_PART=() LN_OF=() nlines=0 lines_for='' wide_cols=102 cre_cols=12 key_cols_w=66
 build_lines() {
     local i
     LN_ROW=() LN_PART=() LN_OF=()
@@ -2224,8 +2232,12 @@ what is in it, then gpgnick key signs it." $((iw - 4))
     # the list, in a box, in what is left: a key's nickname and note on a line of their own when the box is too
     # narrow for them after the rest. The labels over the columns stay at the top of the box, one line or, as for a
     # row, two, as long as the list keeps two lines besides: listh is what is left for the list itself.
-    two=0
-    ((lw >= wide_cols)) || two=1
+    # one line a key while its nickname and note fit after it, Created left out first; on two lines, Created again
+    # where the key's own line has room for it
+    two=0 no_created=0
+    if ((lw < wide_cols - cre_cols)); then two=1; ((lw >= key_cols_w)) || no_created=1
+    elif ((lw < wide_cols)); then no_created=1
+    fi
     if ((two)); then head_text 1; colh=("$LINE"); head_text 2; colh+=("$LINE"); else head_text; colh=("$LINE"); fi
     listh=$((rows - 1 - banner_n - 2 - ${#foot[@]}))
     if ((listh >= ${#colh[@]} + 2)); then listh=$((listh - ${#colh[@]})); else colh=(); fi

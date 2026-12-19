@@ -70,7 +70,7 @@ contains "list: capabilities as gpg shows them" "[C]" "$out"
 first=$(printf '%s\n' "$out" | grep -n 'Secret keys' | cut -d: -f1)
 second=$(printf '%s\n' "$out" | grep -n 'Public keys only' | cut -d: -f1)
 [ "$first" -lt "$second" ] && ok "list: order" || bad "list: order" "$out"
-HEAD='  Type  Algorithm Key ID            Created     Expires     Usage  Status   Nickname       Note'
+HEAD='  Type  Algorithm Key ID            Created     Expires     Usage  Nickname       Note'
 expect "list: the column labels are the first line" "$HEAD" "$(printf '%s\n' "$out" | head -n 1)"
 expect "list: and only once, not under each group" 1 "$(printf '%s\n' "$out" | grep -c 'Algorithm')"
 expect "list: the first group follows them" "Secret keys (1)" "$(printf '%s\n' "$out" | sed -n 2p)"
@@ -94,7 +94,7 @@ expect "resolve: a primary key" "$A" "$("$N" resolve alice)"
 expect "resolve: a subkey gets !" "$AE!" "$("$N" resolve %enc)"
 expect "resolve: set by key ID" "$AS!" "$("$N" resolve sig)"
 contains "note: commas and CJK kept" "main key, 主密钥" "$("$N" list)"
-# each label starts in the column of what it is over, in the line of Alice's key (Status is blank there)
+# each label starts in the column of what it is over, in the line of Alice's key
 expect "list: the labels are over their columns" aligned "$("$N" list | awk -v id="${A#????????????????????????}" '
     function at(s, t, from) { return index(substr(s, from), t) + from - 1 }
     NR == 1 { h = $0 }
@@ -1028,6 +1028,20 @@ if script --version 2>/dev/null | grep -q util-linux; then
     contains "editor: narrow, the keys in fewer words" "↑↓ move" "$(cat "$T/tui.out")"
     contains "editor: the list in a box" "$(printf '\033[K')└──" "$(cat "$T/tui.out")"
     contains "editor: the details in a box" "$(printf '\033[K')│ note: " "$(cat "$T/tui.out")"
+    # one line a key, without Created, until Created fits too; on two lines without Created where the key's own line
+    # has no room for it
+    { sleep 1; k '\033'; sleep 0.5; } |
+        timeout 30 script -qefc "stty rows 30 cols 95; NO_COLOR=1 $N" /dev/null >"$T/tui.out" 2>&1
+    contains "editor: 95 columns, one line a key without Created" \
+        "$(printf '\033[K')│   Type  Algorithm Key ID            Expires     Usage  Nickname       Note" "$(cat "$T/tui.out")"
+    lacks "editor: 95 columns, no Created" "Created" "$(cat "$T/tui.out")"
+    { sleep 1; k '\033'; sleep 0.5; } |
+        timeout 30 script -qefc "stty rows 30 cols 60; NO_COLOR=1 $N" /dev/null >"$T/tui.out" 2>&1
+    contains "editor: 60 columns, two lines without Created" \
+        "$(printf '\033[K')│   Type  Algorithm Key ID            Expires     Usage  " "$(cat "$T/tui.out")"
+    lacks "editor: 60 columns, no Created" "Created" "$(cat "$T/tui.out")"
+    contains "editor: 60 columns, the nickname on a line of its own" "$(printf '\033[K')│           %enc" \
+        "$(cat "$T/tui.out")"
     # small: the labels stay at the top of the list, written once, while the list scrolls under them (the list has three
     # lines, the key last selected on the last of them)
     { sleep 1; k '\033[B'; k '\033[B'; k '\033[B'; k '\033[B'; k '\033'; sleep 0.5; } |
