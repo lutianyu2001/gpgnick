@@ -1,4 +1,5 @@
 # gpgnick
+
 <p align="right">
     <a href="../README.md">English</a> | <strong>中文</strong>
 </p>
@@ -89,6 +90,8 @@ gpgnick list
 gpgnick set KEY [--nick NICK] [--note NOTE]
 gpgnick resolve NICK
 gpgnick key [KEY] [--plain | --encrypt]
+gpgnick merge [--interactive | --no-interactive] [-o OUT] BASE OURS THEIRS [PATH]
+gpgnick show FILE
 gpgnick install [bash] [zsh] [fish] [--bin-dir DIR] [--link-dir DIR] [--no-rc] [--dry-run]
 gpgnick uninstall [bash] [zsh] [fish] [--bin-dir DIR] [--link-dir DIR] [--no-rc] [--dry-run]
 gpgnick status
@@ -102,6 +105,8 @@ gpgnick version | help
 | `set` | 设置密钥的昵称或备注，给空值即清除。`KEY`：指纹、长 key ID 或 `%NICK` |
 | `resolve` | 打印 `%NICK` 代表的 ID：指纹，子密钥带 `!` |
 | `key` | 选择给文件签名的密钥，以及是加密给它（`nicks.gpg`）还是明文保存（`--plain`：`nicks.txt`） |
+| `merge` | 把两个都从同一个共同版本改出来的昵称文件版本合并起来，给 Git 用（见[用 Git 同步](#用-git-同步)） |
+| `show` | 打印昵称文件的文本，给 `git diff` 用 |
 | `install` | 安装副本、`gpg` 链接和 shell 配置（见[安装](#安装)） |
 | `uninstall` | 删除它们；昵称文件保留 |
 | `status` | 真正的 gpg 是哪个、`PATH` 上的 `gpg` 是不是 wrapper、文件及其密钥 |
@@ -148,12 +153,42 @@ gpg --list-secret-keys
 
 `gpgnick status` 会打印文件所用密钥的指纹。请妥善保管这把密钥：没有它，加密的文件就再也读不出来（可以用 `gpg --export-secret-keys` 备份）。
 
+### 用 Git 同步
+
+加密的文件是一整块数据，两台机器各改一处，Git 就无法合并。让 Git 把文件交给 gpgnick 处理：`gpgnick merge` 按条目合并两个版本，`gpgnick show` 打印文件的文本，让 `git diff` 能按行显示改动。在 `.gitattributes` 里写文件在仓库中的路径：
+
+```
+path/to/nicks.gpg merge=gpgnick diff=gpgnick
+```
+
+在 Git 配置里（`~/.gitconfig`，或仓库自己的配置）写下面这些，`gpgnick` 要在 Git 运行时的 `PATH` 上，或者写完整路径：
+
+```
+[merge "gpgnick"]
+    name = gpgnick nicknames file
+    driver = gpgnick merge %O %A %B %P
+[diff "gpgnick"]
+    textconv = gpgnick show
+[mergetool "gpgnick"]
+    cmd = gpgnick merge --interactive -o "$MERGED" "$BASE" "$LOCAL" "$REMOTE"
+    trustExitCode = true
+```
+
+`gpgnick merge` 的规则：
+
+- 两个版本，以及不为空的共同祖先，都必须由各自文件里写的那把密钥签名，而且这把密钥的私钥部分在本机钥匙环里；否则什么都不合并。
+- 每把密钥或子密钥单独合并，昵称和备注作为一个整体：两边相同，或只有一边改过，就采用改动（删除也算改动）。同一把密钥在两边改成了不同的内容、合并后同一个昵称会属于两把密钥、或者两边文件所用的密钥不同，都算冲突。
+- 在终端里，每个冲突逐个询问：采用某一边的值、输入新值，或放弃。两边只叫 A 和 B，因为 `git pull --rebase` 时 Git 会把两边对调。也可以选择把所有冲突一起放到编辑器里决定：合并后的文件作为文本，每个冲突夹在 Git 风格的标记（`<<<<<<< A`、`||||||| common ancestor`、`=======`、`>>>>>>> B`）之间，留下想要的行、删掉标记即可；gpgnick 会检查你保存的内容，不能用就再问。编辑器和 Git 用的一样（`git var GIT_EDITOR`：`GIT_EDITOR`、`core.editor`、`VISUAL`、`EDITOR`），否则依次是 `VISUAL`、`EDITOR`、`vi`。这份副本没有加密，所以放在仓库之外的私有临时目录里（先 `$XDG_RUNTIME_DIR`，否则 `$TMPDIR` 或 `/tmp`），无论怎样结束都会在你用完后删除；编辑器自己在别处留下的东西（比如历史记录）不归 gpgnick 管。没有终端，或加了 `--no-interactive`，合并就失败，Git 报告冲突，文件保持原样，仍然有效；之后用 `git mergetool --tool=gpgnick PATH` 逐个决定，或者在一台机器上用 gpgnick 改好文件再合并。（`git mergetool` 之后 Git 会留下一份 `.orig` 备份，除非 `mergetool.keepBackup` 设为 `false`。）
+- 结果用文件的密钥签名，原文件加密的，结果也加密给它，写进 `%A`（或 `-o` 后面的文件）。gpgnick 自己的文件 `$GPGNICK_FILE` 不会被读取或写入。
+
+`gpgnick show FILE` 打印文件的内容：`# key:` 一行，之后每把密钥一行。不可信的文件，最前面多一行说明原因；读不出来的文件，只有那一行。
+
 ## 环境变量
 
 | 变量 | 说明 |
 |------|------|
 | `GPGNICK_FILE` | 加密的昵称文件；明文文件在它旁边 |
-| `GPGNICK_GPG` | 真正的 gpg，不再从 `PATH` 上查找 |
+| `GPGNICK_GPG` | 真正的 gpg；设置后不从 `PATH` 上查找 |
 | `GPGNICK_BASH` | 使用的 bash（4.2 或更新） |
 | `NO_COLOR` | 关闭编辑界面的颜色 |
 

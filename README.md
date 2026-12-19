@@ -1,4 +1,5 @@
 # gpgnick
+
 <p align="right">
     <strong>English</strong> | <a href="./README/README_CN.md">中文</a>
 </p>
@@ -89,6 +90,8 @@ gpgnick list
 gpgnick set KEY [--nick NICK] [--note NOTE]
 gpgnick resolve NICK
 gpgnick key [KEY] [--plain | --encrypt]
+gpgnick merge [--interactive | --no-interactive] [-o OUT] BASE OURS THEIRS [PATH]
+gpgnick show FILE
 gpgnick install [bash] [zsh] [fish] [--bin-dir DIR] [--link-dir DIR] [--no-rc] [--dry-run]
 gpgnick uninstall [bash] [zsh] [fish] [--bin-dir DIR] [--link-dir DIR] [--no-rc] [--dry-run]
 gpgnick status
@@ -102,6 +105,8 @@ gpgnick version | help
 | `set` | Set a key's nickname or note; an empty one clears it. `KEY`: a fingerprint, a long key ID or `%NICK` |
 | `resolve` | Print the ID `%NICK` stands for: a fingerprint, with `!` for a subkey |
 | `key` | Choose the key the file is signed with, and whether it is encrypted to it (`nicks.gpg`) or kept in plain text (`--plain`: `nicks.txt`) |
+| `merge` | Put together two versions of the nicknames file that were both changed from a common one, for Git (see [Syncing with Git](#syncing-with-git)) |
+| `show` | Print the text a nicknames file holds, for `git diff` |
 | `install` | Install the copy, the `gpg` link and the shell blocks (see [Installation](#installation)) |
 | `uninstall` | Remove them; the nicknames file stays |
 | `status` | Which gpg is the real one, whether `gpg` on `PATH` is the wrapper, the file and its key |
@@ -147,6 +152,36 @@ gpg --list-secret-keys
 ```
 
 `gpgnick status` prints the fingerprint of the file's key. Keep that key safe: without it the encrypted file can never be read again (`gpg --export-secret-keys` makes a copy).
+
+### Syncing with Git
+
+An encrypted file is one blob, which Git cannot merge when two machines each changed it. Let Git hand the file to gpgnick instead: `gpgnick merge` puts two versions together entry by entry, and `gpgnick show` prints a file's text, so that `git diff` can show a change line by line. In `.gitattributes`, the path of the file in the repository:
+
+```
+path/to/nicks.gpg merge=gpgnick diff=gpgnick
+```
+
+and in the Git configuration (`~/.gitconfig`, or the repository's own), with `gpgnick` on the `PATH` Git runs with, or its full path:
+
+```
+[merge "gpgnick"]
+    name = gpgnick nicknames file
+    driver = gpgnick merge %O %A %B %P
+[diff "gpgnick"]
+    textconv = gpgnick show
+[mergetool "gpgnick"]
+    cmd = gpgnick merge --interactive -o "$MERGED" "$BASE" "$LOCAL" "$REMOTE"
+    trustExitCode = true
+```
+
+How `gpgnick merge` decides:
+
+- Both versions, and the common ancestor when it is not empty, must each be signed by their own key, one whose secret part is in this keyring, or nothing is merged.
+- Each key or subkey is merged on its own, nickname and note together: when both sides have the same, or only one side changed it, the change goes in (deleting one is a change). The same key changed differently on both sides, a nickname that the merged file would give to two keys, or a different file key on each side, is a conflict.
+- In a terminal, every conflict is asked about, one at a time: take one side's value, type a new one, or give up. The two sides are only called A and B, because Git swaps them during `git pull --rebase`. Or choose to decide them all in your editor: the merged file as text, each conflict between Git's markers (`<<<<<<< A`, `||||||| common ancestor`, `=======`, `>>>>>>> B`), to resolve by keeping the lines you want and deleting the markers; gpgnick checks what you saved, and asks again when it cannot be used. The editor is the one Git would use (`git var GIT_EDITOR`: `GIT_EDITOR`, `core.editor`, `VISUAL`, `EDITOR`), else `VISUAL`, `EDITOR`, `vi`. That copy is not encrypted, so it is made in a private temporary directory outside the repository (`$XDG_RUNTIME_DIR`, else `$TMPDIR` or `/tmp`), and deleted when you are done, however that ends; what the editor itself keeps elsewhere (its history, say) is not gpgnick's to remove. Without a terminal, or with `--no-interactive`, the merge fails, Git reports a conflict, and the file is left as it was, still valid; decide later with `git mergetool --tool=gpgnick PATH`, or change the file with gpgnick on one machine and merge again. (Git keeps a `.orig` copy of the file after `git mergetool` unless `mergetool.keepBackup` is `false`.)
+- The result is signed with the file's key and, as the file was, encrypted to it, into `%A` (or the file after `-o`). gpgnick's own file, `$GPGNICK_FILE`, is not read or written.
+
+`gpgnick show FILE` prints what a file holds: the `# key:` line and one line a key. A file that cannot be trusted has a line first that says why, and one that cannot be read, only that line.
 
 ## Environment Variables
 

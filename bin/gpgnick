@@ -141,6 +141,21 @@ gpgnick: nicknames and notes for GnuPG keys and subkeys, and a gpg that takes %N
       key. A key must have its secret part here. The file is saved again, as chosen. gpgnick install asks the same
       when no key has been chosen yet; gpgnick uninstall moves a key it made out of the keyring into
       ~/gpgnick-key-KEYID.asc, with the nicknames left in plain text, signed with it.
+  gpgnick merge [--interactive | --no-interactive] [-o OUT] BASE OURS THEIRS [PATH]
+      For git, which cannot merge an encrypted file: put OURS and THEIRS together, key by key, both changed from BASE
+      (an empty BASE is none). All three must be signed by their own key, one whose secret part is here. A change
+      on one side only goes in; the same key changed differently on both sides, a nickname that two keys would
+      have, or a different file key on each side is a conflict: asked about one by one on a terminal (always with
+      --interactive, never with --no-interactive), or all in an editor (the one git uses, else $VISUAL, $EDITOR, vi):
+      the merged file with git's conflict markers, a copy in a private directory outside the repository, deleted
+      afterwards. With no terminal the merge fails, and OURS is as it was. The result, in the form OURS has
+      (encrypted or plain), goes into OURS, or into OUT. For git, the merge driver is gpgnick merge %O %A %B %P
+      (merge.gpgnick.driver, with "nicks.gpg merge=gpgnick" in .gitattributes); git mergetool --tool=gpgnick decides
+      the conflicts afterwards (mergetool.gpgnick.cmd is gpgnick merge --interactive -o "$MERGED" "$BASE" "$LOCAL"
+      "$REMOTE"; trustExitCode true).
+  gpgnick show FILE
+      Print the text a nicknames file holds, for git diff (diff.gpgnick.textconv is gpgnick show, with "nicks.gpg
+      diff=gpgnick"): with a line first that says so when it cannot be trusted, or only that when it cannot be read.
   gpgnick install [bash] [zsh] [fish] [--bin-dir DIR] [--link-dir DIR] [--no-rc] [--dry-run]
       Copy gpgnick to ~/.local/bin (--bin-dir), make ~/.local/share/gpgnick/bin/gpg (--link-dir), a link to that
       copy, and put the link's directory first on PATH, so that gpg takes %NICK: a block between
@@ -232,8 +247,6 @@ parse_table() {
 # file, when unlock_with gave it a keyring of its own.
 SIG=good WHY='' ENC_TO='' NO_KEY=0 FILE_HOME=() TEMP_HOME=''
 load_table() {
-    local text st sw sr line signer='' dkey='' bad=0 ok=0 nodata=0 unchecked=''
-    local -a w
     WHY='' SIG=good ENC_TO='' NO_KEY=0
     if [[ -e $file ]]; then
         store=$file mode=enc
@@ -244,11 +257,20 @@ load_table() {
         store=$file mode=''
         return 0
     fi
+    load_store
+}
+
+# load_store: what load_table does with the file it found: the file in $src (or, with none, $store, as it is for the
+# nicknames file; a merge reads files of other names, and says what to call them in $store), in the form $mode says.
+src=''
+load_store() {
+    local text st sw sr line signer='' dkey='' bad=0 ok=0 nodata=0 unchecked='' from=${src:-$store}
+    local -a w
     st=$(mktemp "${TMPDIR:-/tmp}/gpgnick.XXXXXX") || return 1
     # shellcheck disable=SC2094  # written by gpg through one, read back through the other
     exec {sw}>"$st" {sr}<"$st"
     rm -f -- "$st"
-    text=$("$REAL" ${FILE_HOME[@]+"${FILE_HOME[@]}"} --batch --quiet --status-fd 3 --decrypt -- "$store" 3>&"$sw" \
+    text=$("$REAL" ${FILE_HOME[@]+"${FILE_HOME[@]}"} --batch --quiet --status-fd 3 --decrypt -- "$from" 3>&"$sw" \
         2>/dev/null)
     while IFS= read -r line; do
         IFS=' ' read -r -a w <<<"$line"
@@ -268,7 +290,7 @@ load_table() {
     if ((!ok)); then
         # plain text that is not signed at all: read as it is, to be checked and signed again
         [[ $mode == plain ]] && ((nodata)) || return 1
-        text=$(<"$store") WHY=''
+        text=$(<"$from") WHY=''
     fi
     parse_table "$text"
     if ((bad)); then SIG="its signature is bad"
@@ -330,9 +352,10 @@ unlock() {
     locked=0
 }
 
+table_head='# gpgnick: one line a key, ID,NICK,NOTE. ID is a fingerprint; one that ends in ! is a subkey.'
 serialize() {
     local id
-    printf '# gpgnick: one line a key, ID,NICK,NOTE. ID is a fingerprint; one that ends in ! is a subkey.\n'
+    printf '%s\n' "$table_head"
     printf '# key: %s\n' "$file_key"
     for id in ${T_ORDER[@]+"${T_ORDER[@]}"}; do
         [[ -n ${T_NICK[$id]}${T_NOTE[$id]} ]] || continue
@@ -349,14 +372,13 @@ ask_here() {
 }
 
 # save_table: the table signed with $file_key and, as mode says, encrypted to it (nicks.gpg) or in plain text
-# (nicks.txt), through a pipe, into a new file that then takes the old one's place; the other one, if there is one,
-# goes. Under the lock, and only when the files are still those that were read.
+# (nicks.txt), into a new file that then takes the old one's place; the other one, if there is one, goes. Under the
+# lock, and only when the files are still those that were read.
 save_table() {
     [[ -n $file_key ]] || { ERR="no key chosen for the nicknames file: gpgnick key chooses one"; return 1; }
     [[ -n $mode ]] || mode=enc
-    local to=$file other=$pfile dir tmp err what="sign with and encrypt to"
-    local -a args=(--sign --encrypt --recipient "$file_key")
-    [[ $mode != plain ]] || to=$pfile other=$file args=(--clearsign) what="sign with"
+    local to=$file other=$pfile dir
+    [[ $mode != plain ]] || to=$pfile other=$file
     dir=${to%/*}
     [[ $to == */* ]] || dir=.
     mkdir -p -- "$dir" || { ERR="cannot make $dir"; return 1; }
@@ -366,25 +388,35 @@ save_table() {
         ERR="$store was changed by another gpgnick since it was read; run again"
         return 1
     fi
+    write_table "$to" "$mode" || { unlock; return 1; }
+    rm -f -- "$other"
+    store=$to
+    LOADED_SUM=$(file_sum) SIG=good
+    unlock
+}
+
+# write_table TO MODE: the table signed with $file_key and, for MODE enc, encrypted to it, through a pipe, into a new
+# file that takes the place of TO (clearsigned plain text for MODE plain). Nothing else is touched, no lock taken.
+# Status 1 with $ERR, TO as it was.
+write_table() {
+    local to=$1 how=$2 dir tmp err what="sign with and encrypt to"
+    local -a args=(--sign --encrypt --recipient "$file_key") ASK
+    [[ $how != plain ]] || args=(--clearsign) what="sign with"
+    dir=${to%/*}
+    [[ $to == */* ]] || dir=.
     tmp=$dir/.${to##*/}.$$.tmp
     # not --batch, so that gpg can ask for the passphrase (on this terminal, see ask_here); trusting its key, one
     # whose secret part is here (or the signing fails): one brought from another machine is often of unknown trust
-    local -a ASK
     ask_here
     if ! err=$(serialize | "$REAL" ${FILE_HOME[@]+"${FILE_HOME[@]}"} ${ASK[@]+"${ASK[@]}"} --yes --quiet \
         --trust-model always --local-user "$file_key" "${args[@]}" \
         --output "$tmp" 2>&1 >/dev/null); then
         rm -f -- "$tmp"
-        unlock
         err=${err%"$nl"} err=${err##*"$nl"} err=${err#gpg: }
         ERR="gpg could not $what $file_key${err:+: $err}"
         return 1
     fi
-    if ! mv -f -- "$tmp" "$to"; then rm -f -- "$tmp"; unlock; ERR="cannot write $to"; return 1; fi
-    rm -f -- "$other"
-    store=$to
-    LOADED_SUM=$(file_sum) SIG=good
-    unlock
+    if ! mv -f -- "$tmp" "$to"; then rm -f -- "$tmp"; ERR="cannot write $to"; return 1; fi
 }
 
 # keep_safe MODE: for a key gpgnick did not make, which may one day be deleted or replaced for something else, what
@@ -1346,6 +1378,577 @@ cmd_status() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
+# For git: show and merge. The nicknames file is one signed, encrypted blob, which git can neither show a change of nor
+# put two changes of together; these work on files of any name, and not on gpgnick's own: that file is not read,
+# locked or written.
+
+# form_of PATH: into FORM: enc for what is encrypted (a binary OpenPGP message starts with a byte of 128 or more; or
+# its armor), else plain: a clearsigned text, or one that is not signed at all.
+form_of() {
+    local first=0
+    [[ ! -s $1 ]] || first=$(LC_ALL=C head -c 1 -- "$1" 2>/dev/null | od -An -tu1)
+    first=${first//[[:space:]]/}
+    if ((${first:-0} >= 128)) || LC_ALL=C grep -q -a -m 1 '^-----BEGIN PGP MESSAGE-----' -- "$1" 2>/dev/null; then
+        FORM=enc
+    else
+        FORM=plain
+    fi
+}
+
+# cmd_show FILE: for git's textconv: the text FILE holds, as serialize writes it, so that a diff of two is line by line;
+# with a line before it when FILE cannot be trusted. A file that cannot be read gives a line that says so, and status
+# 0, so that git diff goes on.
+cmd_show() {
+    [[ ${1-} != -- ]] || shift
+    (($# == 1)) || { usage >&2; exit 2; }
+    local why=''
+    store=$1 src='' WHY='' SIG=good ENC_TO='' NO_KEY=0 file_key=''
+    if [[ -z $REAL ]]; then why="no gpg found on PATH"
+    elif [[ ! -r $1 ]]; then why="no such file"
+    else
+        form_of "$1"
+        mode=$FORM
+        load_store || why=${WHY:-gpg could not decrypt or check it}
+    fi
+    if [[ -n $why ]]; then printf '# gpgnick: cannot be read: %s\n' "${why//[[:cntrl:]]/?}"; return 0; fi
+    [[ $SIG == good ]] || printf '# gpgnick: cannot be trusted: %s\n' "${SIG//[[:cntrl:]]/?}"
+    serialize
+}
+
+# The sides of a merge: b the common ancestor, o OURS ("A"), t THEIRS ("B"). X_KEY: the key each one's file names;
+# X_FORM: enc or plain; X_IDS: its ids in order, space apart; X_NICK and X_NOTE: those of an id, at "SIDE,ID".
+declare -A X_KEY=() X_FORM=() X_IDS=() X_NICK=() X_NOTE=()
+# The merged table: M_IDS in order, M_VAL the entry of each as VAL has it (none yet for those in CONF, which the two
+# sides changed differently), MKEY the key for the file (none yet when KCONF is 1: the sides changed it differently).
+# DUPS: the nicknames that more than one id has, HOLD the ids that have each, space apart.
+declare -A M_VAL=() HOLD=()
+M_IDS=() CONF=() DUPS=() KCONF=0 MKEY=''
+
+# merge_load SIDE PATH LABEL: one side of a merge, read as load_table reads the nicknames file and let in only when it
+# can be trusted, into X_*; LABEL is what it is called when something is said of it. A base with nothing in it is no
+# entries and no key. Status 1 with $ERR when it cannot be used.
+merge_load() {
+    local s=$1 id
+    X_KEY[$s]='' X_FORM[$s]='' X_IDS[$s]=''
+    if [[ $s == b && ! -s $2 ]]; then return 0; fi
+    [[ -r $2 ]] || { ERR="$3 cannot be read: no such file"; return 1; }
+    T_NICK=() T_NOTE=() NICK_TO_ID=() T_ORDER=() file_key=''
+    WHY='' SIG=good ENC_TO='' NO_KEY=0
+    form_of "$2"
+    src=$2 store=$3 mode=$FORM
+    if ! load_store; then
+        src=''
+        ERR="$3 cannot be read: ${WHY:-gpg could not decrypt or check it}"
+        return 1
+    fi
+    src=''
+    [[ $SIG == good ]] || { ERR="$3 cannot be trusted: $SIG"; return 1; }
+    X_KEY[$s]=$file_key X_FORM[$s]=$FORM X_IDS[$s]=${T_ORDER[*]-}
+    for id in ${T_ORDER[@]+"${T_ORDER[@]}"}; do X_NICK[$s,$id]=${T_NICK[$id]} X_NOTE[$s,$id]=${T_NOTE[$id]}; done
+}
+
+# mk_val NICK NOTE, side_val SIDE ID: into VAL, an entry as one string, the nickname, a newline, the note; none (empty)
+# for one with neither, as the file has none; from the arguments, or from what a side has for ID.
+mk_val() { if [[ -z $1$2 ]]; then VAL=''; else VAL=$1$nl$2; fi; }
+side_val() { mk_val "${X_NICK[$1,$2]-}" "${X_NOTE[$1,$2]-}"; }
+
+# val_text VALUE: VALUE in words, into VT.
+val_text() {
+    local n t
+    VT='(none)'
+    [[ -n $1 ]] || return 0
+    n=${1%%"$nl"*} t=${1#*"$nl"}
+    VT=''
+    [[ -z $n ]] || VT="nickname %$n"
+    [[ -z $t ]] || VT+="${VT:+, }note: $t"
+}
+
+# key_line ID: ID, and the first user ID of its key when this keyring has it, into KL.
+key_line() {
+    local line found=0
+    local -a f
+    KL=$1
+    while IFS= read -r line; do
+        [[ $line == uid:* ]] || continue
+        IFS=: read -r -a f <<<"$line"
+        printf -v line '%b' "${f[9]-}"
+        KL+="  ${line//[[:cntrl:]]/?}" found=1
+        break
+    done < <("$REAL" --batch --with-colons --fixed-list-mode --list-keys -- "${1%!}" 2>/dev/null)
+    ((found)) || KL+="  (not in this keyring)"
+}
+
+# merge_tables: the three-way merge. For each id of A, then those of B that A lacks, the entry is what the two sides
+# have when they have the same, else what one has when the other still has what the common ancestor had; else the
+# sides changed it differently (one may have deleted it): CONF. The same for the file's key.
+merge_tables() {
+    declare -A seen=()
+    local id b o t
+    M_IDS=() M_VAL=() CONF=() KCONF=0
+    for id in ${X_IDS[o]} ${X_IDS[t]}; do
+        [[ -z ${seen[$id]+x} ]] || continue
+        seen[$id]=1
+        M_IDS+=("$id")
+        side_val b "$id"; b=$VAL
+        side_val o "$id"; o=$VAL
+        side_val t "$id"; t=$VAL
+        if [[ $o == "$t" || $t == "$b" ]]; then M_VAL[$id]=$o
+        elif [[ $o == "$b" ]]; then M_VAL[$id]=$t
+        else CONF+=("$id")
+        fi
+    done
+    if [[ ${X_KEY[o]} == "${X_KEY[t]}" || ${X_KEY[t]} == "${X_KEY[b]}" ]]; then MKEY=${X_KEY[o]}
+    elif [[ ${X_KEY[o]} == "${X_KEY[b]}" ]]; then MKEY=${X_KEY[t]}
+    else MKEY='' KCONF=1
+    fi
+}
+
+# find_dups: DUPS and HOLD, from the entries M_VAL has so far.
+find_dups() {
+    local id n
+    DUPS=() HOLD=()
+    for id in ${M_IDS[@]+"${M_IDS[@]}"}; do
+        n=${M_VAL[$id]-}
+        n=${n%%"$nl"*}
+        [[ -n $n ]] || continue
+        if [[ -z ${HOLD[$n]+x} ]]; then HOLD[$n]=$id; continue; fi
+        [[ ${HOLD[$n]} == *' '* ]] || DUPS+=("$n")
+        HOLD[$n]+=" $id"
+    done
+}
+
+# merge_report: every conflict, on standard error, when there is no terminal to ask on.
+merge_report() {
+    local id n x
+    say "merge: $shown was changed on both sides in ways no rule decides; nothing was merged, and $kept is as it was:"
+    if ((KCONF)); then
+        say "  the key that signs the file: A names ${X_KEY[o]}, B names ${X_KEY[t]}" \
+            "${X_KEY[b]:+(the common ancestor: ${X_KEY[b]})}"
+    fi
+    for id in ${CONF[@]+"${CONF[@]}"}; do
+        key_line "$id"
+        say "  $KL"
+        for x in b o t; do
+            side_val "$x" "$id"
+            val_text "$VAL"
+            case $x in b) say "      common ancestor: $VT" ;; o) say "      A: $VT" ;; t) say "      B: $VT" ;; esac
+        done
+    done
+    for n in ${DUPS[@]+"${DUPS[@]}"}; do
+        say "  the nickname %$n would be the nickname of more than one key:"
+        for id in ${HOLD[$n]}; do key_line "$id"; say "      $KL"; done
+    done
+    say "to decide them one by one on a terminal: git mergetool --tool=gpgnick${path:+ $path}; or change the file" \
+        "with gpgnick on one machine, then merge again"
+}
+
+# nick_owner NICK ID: status 0 and into OWNER the id, other than ID, that has the nickname NICK in M_VAL.
+nick_owner() {
+    local id v
+    OWNER=''
+    for id in ${M_IDS[@]+"${M_IDS[@]}"}; do
+        v=${M_VAL[$id]-}
+        [[ $id != "$2" && -n $v && ${v%%"$nl"*} == "$1" ]] || continue
+        OWNER=$id
+        return 0
+    done
+    return 1
+}
+
+# ask_nick PROMPT DEFAULT ID: a nickname for ID, with DEFAULT filled in, on the terminal, into NEWNICK (empty: none);
+# asked again until it can be used. Status 1 when there is no more input.
+ask_nick() {
+    local in
+    while :; do
+        IFS= read -r -e -i "$2" -p "$1" in || return 1
+        trim "$in"
+        in=${TRIMMED#%}
+        [[ -n $in ]] || break
+        if ! valid_nick "$in"; then say "${nick_rule//"$nl"/ }"; continue; fi
+        if nick_owner "$in" "$3"; then say "$in is already the nickname of $OWNER"; continue; fi
+        break
+    done
+    NEWNICK=$in
+}
+
+# ask_entry ID VALUE: the entry for ID typed in, VALUE filled in, into M_VAL. Status 1 when there is no more input.
+ask_entry() {
+    local note=${2#*"$nl"} in
+    [[ $2 == *"$nl"* ]] || note=''
+    ask_nick "[gpgnick] Nickname (empty for none): %" "${2%%"$nl"*}" "$1" || return 1
+    IFS= read -r -e -i "$note" -p "[gpgnick] Note (empty for none): " in || return 1
+    mk_val "$NEWNICK" "${in//[[:cntrl:]]/}"
+    M_VAL[$1]=$VAL
+}
+
+# The editor for a merge: the merged file as text, with each conflict as git shows one, in a directory only its owner
+# can use, outside the repository (MERGE_TMP: gone on every way out, merge_tmp_gone is in the EXIT trap).
+MERGE_TMP='' MERGE_ED=''
+merge_tmp_gone() {
+    [[ -n $MERGE_TMP ]] || return 0
+    rm -rf -- "$MERGE_TMP"
+    MERGE_TMP=''
+}
+
+# merge_editor: the editor's command into MERGE_ED, as git chooses it (git var GIT_EDITOR: $GIT_EDITOR, core.editor,
+# $VISUAL, $EDITOR), else $VISUAL, $EDITOR, vi.
+merge_editor() {
+    MERGE_ED=''
+    if command -v git >/dev/null 2>&1; then MERGE_ED=$(git var GIT_EDITOR 2>/dev/null) || MERGE_ED=''; fi
+    [[ -n $MERGE_ED ]] || MERGE_ED=${VISUAL:-${EDITOR:-vi}}
+}
+
+# merge_tmpdir: MERGE_TMP, a new directory (mode 700) in $XDG_RUNTIME_DIR when that is one that can be written to
+# (memory, on Linux), else in $TMPDIR, else in /tmp; never inside the current directory or the git repository: plain
+# text must not be where `git add` can reach it. Status 1 when there is no such place.
+merge_tmpdir() {
+    local base dir here top=''
+    here=$(pwd -P)
+    if command -v git >/dev/null 2>&1; then top=$(git rev-parse --show-toplevel 2>/dev/null) || top=''; fi
+    for base in "${XDG_RUNTIME_DIR-}" "${TMPDIR-}" /tmp; do
+        [[ -n $base && -d $base && -w $base ]] || continue
+        dir=$(cd -- "$base" 2>/dev/null && pwd -P) || continue
+        case $dir/ in "$here"/*) continue ;; esac
+        [[ -z $top ]] || case $dir/ in "$top"/*) continue ;; esac
+        MERGE_TMP=$(mktemp -d "$dir/gpgnick-merge.XXXXXX" 2>/dev/null) && return 0
+    done
+    MERGE_TMP=''
+    return 1
+}
+
+# entry_line ID VALUE: an entry as the file has it, into ENTRY, a control character shown as "?";
+# render_side SIDE ID: the line SIDE has for ID, if it has one, on standard output.
+entry_line() {
+    local n=${2%%"$nl"*} t=${2#*"$nl"}
+    n=${n//[[:cntrl:]]/?} t=${t//[[:cntrl:]]/?}
+    ENTRY="$1,$n,$t"
+}
+render_side() {
+    side_val "$1" "$2"
+    [[ -z $VAL ]] || { entry_line "$2" "$VAL"; printf '%s\n' "$ENTRY"; }
+}
+
+# merge_render: the merged file as the editor is given it, on standard output: as serialize writes it, in the merged
+# order, and where the sides disagree a block as git writes one with diff3: A's line, the common ancestor's, B's (an
+# entry a side does not have is an empty part). A nickname that more than one key would have: their lines together
+# in one block, as they collide, to change all but one. The file's key in conflict: the "# key:" line so, in a block.
+merge_render() {
+    local id n x v
+    declare -A isconf=() dupof=() shown_dup=()
+    for id in ${CONF[@]+"${CONF[@]}"}; do isconf[$id]=1; done
+    for n in ${DUPS[@]+"${DUPS[@]}"}; do for id in ${HOLD[$n]}; do dupof[$id]=$n; done; done
+    cat <<EOT
+# gpgnick: merging $shown, decided here. Below is the merged file; where the sides disagree there is a block:
+#   <<<<<<< A, ||||||| common ancestor, =======, >>>>>>> B: the key's line on each side, and as it was before
+#   <<<<<<< same nickname, >>>>>>> same nickname: keys that would have one nickname; change all but one
+#   around "# key:": the two sides sign the file with different keys; keep one
+# Keep what you want of each block and delete its marker lines (<<<<<<<, |||||||, =======, >>>>>>>). Any other line
+# may be changed too. Save and quit to use the file; quit with it unchanged, or empty it, to give up.
+# Lines that start with # are not read, but the "# key:" one. This copy is not encrypted: it is in a private
+# directory outside the repository, deleted when you are done.
+EOT
+    printf '%s\n' "$table_head"
+    if ((KCONF)); then
+        printf '<<<<<<< A\n# key: %s\n||||||| common ancestor\n' "${X_KEY[o]}"
+        [[ -z ${X_KEY[b]} ]] || printf '# key: %s\n' "${X_KEY[b]}"
+        printf '=======\n# key: %s\n>>>>>>> B\n' "${X_KEY[t]}"
+    else
+        printf '# key: %s\n' "$MKEY"
+    fi
+    for id in ${M_IDS[@]+"${M_IDS[@]}"}; do
+        if [[ -n ${isconf[$id]+x} ]]; then
+            printf '<<<<<<< A\n'
+            render_side o "$id"
+            printf '||||||| common ancestor\n'
+            render_side b "$id"
+            printf '=======\n'
+            render_side t "$id"
+            printf '>>>>>>> B\n'
+        elif [[ -n ${dupof[$id]+x} ]]; then
+            n=${dupof[$id]}
+            [[ -z ${shown_dup[$n]+x} ]] || continue
+            shown_dup[$n]=1
+            printf '<<<<<<< same nickname\n'
+            for x in ${HOLD[$n]}; do entry_line "$x" "${M_VAL[$x]}"; printf '%s\n' "$ENTRY"; done
+            printf '>>>>>>> same nickname\n'
+        else
+            v=${M_VAL[$id]-}
+            [[ -z $v ]] || { entry_line "$id" "$v"; printf '%s\n' "$ENTRY"; }
+        fi
+    done
+}
+
+# edit_parse TEXT: the edited file, read by the rules the nicknames file has (comment lines, ID,NICK,NOTE lines, one
+# "# key:" line), but with every fault an error, not a line dropped: a marker line left, a line not ID,NICK,NOTE, an ID
+# that is not a fingerprint or is there twice, a nickname that is not one or is on two keys, a control character, no
+# key line or more than one, a key that is not here with its secret part and able to sign (and, for the encrypted form,
+# to encrypt). Into EP_IDS, EP_VAL (as VAL) and EP_KEY; the faults into EP_ERRN (the line, 0 for the file as a whole)
+# and EP_ERRM. Status 1 when there are any.
+declare -A EP_VAL=()
+EP_IDS=() EP_ERRN=() EP_ERRM=() EP_KEY=''
+edit_err() { EP_ERRN+=("$1"); EP_ERRM+=("$2"); }
+edit_parse() {
+    local line id rest nick note n=0 nkeys=0 key='' keyline=0 how=${X_FORM[o]} f can=sign
+    local key_re='^#[[:space:]]*(key|recipient):[[:space:]]*([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})[[:space:]]*$'
+    declare -A id_at=() nick_at=()
+    EP_IDS=() EP_VAL=() EP_ERRN=() EP_ERRM=() EP_KEY=''
+    while IFS= read -r line; do
+        line=${line%$'\r'}
+        n=$((n + 1))
+        case $line in
+            '<<<<<<<'* | '|||||||'* | '======='* | '>>>>>>>'*)
+                edit_err "$n" "a conflict marker is still here: decide the block, and delete its marker lines"
+                continue
+                ;;
+            '# problem:'*) continue ;;
+        esac
+        if [[ $line == '#'* ]]; then
+            if [[ $line =~ $key_re ]]; then
+                nkeys=$((nkeys + 1))
+                if ((nkeys == 1)); then
+                    key=${BASH_REMATCH[2]^^} keyline=$n
+                else
+                    edit_err "$n" "another \"# key:\" line: keep one"
+                fi
+            elif [[ $line =~ ^#[[:space:]]*(key|recipient): ]]; then
+                edit_err "$n" "that is not a fingerprint after \"# key:\""
+            fi
+            continue
+        fi
+        [[ -n ${line//[[:space:]]/} ]] || continue
+        if [[ $line == *[[:cntrl:]]* ]]; then
+            edit_err "$n" "it has a control character (a tab, say), which is not allowed"
+            continue
+        fi
+        if [[ $line != *,* ]]; then edit_err "$n" "not ID,NICK,NOTE"; continue; fi
+        id=${line%%,*} rest=${line#*,}
+        if [[ $rest == *,* ]]; then nick=${rest%%,*} note=${rest#*,}; else nick=$rest note=''; fi
+        trim "$id"; id=${TRIMMED^^}
+        trim "$nick"; nick=$TRIMMED
+        if ! valid_id "$id"; then edit_err "$n" "$id is not a fingerprint"; continue; fi
+        if [[ -n ${id_at[$id]+x} ]]; then edit_err "$n" "$id is there twice, also on line ${id_at[$id]}"; continue; fi
+        id_at[$id]=$n
+        if [[ -n $nick ]]; then
+            if ! valid_nick "$nick"; then
+                edit_err "$n" "$nick cannot be a nickname: ${nick_rule//"$nl"/ }"
+                continue
+            fi
+            if [[ -n ${nick_at[$nick]+x} ]]; then
+                edit_err "$n" "the nickname $nick is also on line ${nick_at[$nick]}"
+                continue
+            fi
+            nick_at[$nick]=$n
+        fi
+        EP_IDS+=("$id")
+        mk_val "$nick" "$note"
+        EP_VAL[$id]=$VAL
+    done <<<"$1"
+    if ((nkeys == 0)); then
+        edit_err 0 "there is no \"# key: FINGERPRINT\" line"
+    else
+        [[ $how == plain ]] || can="sign and encrypt"
+        usable_keys "$how"
+        for f in ${UK_FPR[@]+"${UK_FPR[@]}"}; do [[ $f != "$key" ]] || keyline=-$keyline; done
+        ((keyline < 0)) || edit_err "$keyline" "$key is not a key whose secret part is here and that can $can"
+        EP_KEY=$key
+    fi
+    ((${#EP_ERRN[@]} == 0))
+}
+
+# edit_annotate TEXT: TEXT with a "# problem:" comment above each line EP_ERRN names (above the first, for the file as a
+# whole), and none left from the round before, into ANNOTATED.
+edit_annotate() {
+    local line n=0 i
+    declare -A at=()
+    for ((i = 0; i < ${#EP_ERRN[@]}; i++)); do at[${EP_ERRN[i]}]+="# problem: ${EP_ERRM[i]}$nl"; done
+    ANNOTATED=${at[0]-}
+    while IFS= read -r line; do
+        n=$((n + 1))
+        [[ $line != '# problem:'* ]] || continue
+        ANNOTATED+=${at[$n]-}$line$nl
+    done <<<"$1"
+}
+
+# merge_edit: the conflicts decided in the editor: the merged file (merge_render) in a private directory, edited, and
+# read back (edit_parse); when it cannot be used, what is wrong is said, and asked what to do. Status 0 when decided
+# (M_IDS, M_VAL and MKEY are what the file says, nothing is in conflict); 1 when given up, or the editor left the file
+# as it was, or empty; 2 when to be decided one by one instead. The directory is gone before this returns.
+merge_edit() {
+    local file old new rc i id
+    if ! merge_tmpdir; then
+        say "merge: there is no private place outside the repository to put the file for an editor"
+        return 2
+    fi
+    file=$MERGE_TMP/nicks-merge.txt
+    merge_render >"$file"
+    while :; do
+        old=$(<"$file")
+        merge_editor
+        sh -c "$MERGE_ED \"\$@\"" editor "$file" </dev/tty >/dev/tty 2>&1
+        rc=$?
+        new=''
+        [[ ! -r $file ]] || new=$(<"$file")
+        if ((rc != 0)); then
+            EP_ERRN=(0) EP_ERRM=("the editor ($MERGE_ED) ended with status $rc")
+        elif [[ $new == "$old" || -z ${new//[[:space:]]/} ]]; then
+            merge_tmp_gone
+            tell "$shown: the file is as it was, or empty: given up"
+            return 1
+        elif edit_parse "$new"; then
+            merge_tmp_gone
+            M_IDS=(${EP_IDS[@]+"${EP_IDS[@]}"}) M_VAL=() CONF=() DUPS=() HOLD=() KCONF=0 MKEY=$EP_KEY
+            for id in ${EP_IDS[@]+"${EP_IDS[@]}"}; do M_VAL[$id]=${EP_VAL[$id]}; done
+            return 0
+        fi
+        say "$shown: the edited file cannot be used:"
+        for ((i = 0; i < ${#EP_ERRN[@]}; i++)); do
+            if ((EP_ERRN[i] > 0)); then say "  line ${EP_ERRN[i]}: ${EP_ERRM[i]}"; else say "  ${EP_ERRM[i]}"; fi
+        done
+        edit_annotate "$new"
+        printf '%s' "$ANNOTATED" >"$file"
+        menu "[gpgnick] What now?" "Edit it again (what is wrong is noted in the file)" "Decide one by one instead" \
+            "Give up: nothing is written" || { merge_tmp_gone; return 1; }
+        case $CHOICE in
+            0) ;;
+            1) merge_tmp_gone; return 2 ;;
+            *) merge_tmp_gone; return 1 ;;
+        esac
+    done
+}
+
+# merge_ask: the conflicts, on the terminal (standard input and output are it): asked first how to decide them, one by
+# one (merge_ask_each) or in an editor (merge_edit; one by one after all when it is asked for). The answers into MKEY,
+# M_IDS and M_VAL. Status 1 when given up.
+merge_ask() {
+    local n=$((KCONF + ${#CONF[@]} + ${#DUPS[@]})) what=conflicts rc=0
+    ((n != 1)) || what=conflict
+    merge_editor
+    menu "[gpgnick] $shown: $n $what. How should they be decided?" "One by one, here" \
+        "In an editor ($MERGE_ED): conflict markers as in git, on a copy deleted afterwards" \
+        "Give up: nothing is written" || return 1
+    case $CHOICE in
+        0) merge_ask_each ;;
+        1)
+            merge_edit || rc=$?
+            case $rc in 0) return 0 ;; 1) return 1 ;; esac
+            merge_ask_each
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# merge_ask_each: what is in conflict, one thing at a time, on the terminal (standard input and output are it): the
+# file's key, then each entry the sides changed differently, then each nickname that more than one key has. The
+# answers into MKEY and M_VAL. Status 1 when given up.
+merge_ask_each() {
+    local i id n short keeper v
+    local -a opts ids
+    if ((KCONF)); then
+        tell "$shown: the two sides sign the file with different keys${X_KEY[b]:+ (before: ${X_KEY[b]})}:"
+        key_line "${X_KEY[o]}"; opts=("A: $KL")
+        key_line "${X_KEY[t]}"; opts+=("B: $KL")
+        menu "[gpgnick] Which key should sign the merged file?" "${opts[@]}" "Give up: nothing is written" || return 1
+        case $CHOICE in 0) MKEY=${X_KEY[o]} ;; 1) MKEY=${X_KEY[t]} ;; *) return 1 ;; esac
+    fi
+    for ((i = 0; i < ${#CONF[@]}; i++)); do
+        id=${CONF[i]}
+        tell "$shown, $((i + 1)) of ${#CONF[@]}: the two sides changed this key differently:"
+        key_line "$id"
+        printf '    %s\n' "$KL"
+        side_val b "$id"; val_text "$VAL"; printf '      common ancestor: %s\n' "$VT"
+        side_val o "$id"; val_text "$VAL"; opts=("A: $VT"); printf '      A: %s\n' "$VT"
+        side_val t "$id"; val_text "$VAL"; opts+=("B: $VT"); printf '      B: %s\n' "$VT"
+        while :; do
+            menu "[gpgnick] What should the merged file have for it?" "${opts[@]}" \
+                "Another nickname and note (empty both: none)" "Give up: nothing is written" || return 1
+            case $CHOICE in
+                0) side_val o "$id"; M_VAL[$id]=$VAL; break ;;
+                1) side_val t "$id"; M_VAL[$id]=$VAL; break ;;
+                2) side_val o "$id"; ask_entry "$id" "$VAL" && break ;;
+                *) return 1 ;;
+            esac
+        done
+    done
+    find_dups
+    while ((${#DUPS[@]})); do
+        n=${DUPS[0]}
+        IFS=' ' read -r -a ids <<<"${HOLD[$n]}"
+        tell "$shown: the nickname %$n would be on more than one key:"
+        opts=()
+        for id in "${ids[@]}"; do key_line "$id"; opts+=("$KL"); done
+        printf '    %s\n' "${opts[@]}"
+        menu "[gpgnick] Which key keeps %$n?" "${opts[@]}" "Give up: nothing is written" || return 1
+        ((CHOICE < ${#ids[@]})) || return 1
+        keeper=${ids[CHOICE]}
+        for id in "${ids[@]}"; do
+            [[ $id != "$keeper" ]] || continue
+            short=${id%!}
+            short=${short:${#short}-16}
+            ask_nick "[gpgnick] A new nickname for $short, which loses %$n (empty for none): %" '' "$id" || return 1
+            v=${M_VAL[$id]}
+            mk_val "$NEWNICK" "${v#*"$nl"}"
+            M_VAL[$id]=$VAL
+        done
+        find_dups
+    done
+}
+
+# cmd_merge: see usage. Status 0 when merged, 1 when it cannot be, with nothing written, 2 for a wrong command line.
+cmd_merge() {
+    local want=auto out='' base ours theirs path='' ask=0 id v how bad=0 rc shown kept
+    while (($#)); do
+        case $1 in
+            --interactive) want=yes; shift ;;
+            --no-interactive) want=no; shift ;;
+            -o | --output) (($# >= 2)) || { usage >&2; exit 2; }; out=$2; shift 2 ;;
+            -o?*) out=${1#-o}; shift ;;
+            --) shift; break ;;
+            -?*) usage >&2; exit 2 ;;
+            *) break ;;
+        esac
+    done
+    (($# == 3 || $# == 4)) || { usage >&2; exit 2; }
+    base=$1 ours=$2 theirs=$3 path=${4-}
+    need_gpg
+    shown=${path:-${out:-the nicknames file}}
+    [[ -n $out ]] || out=$ours
+    kept=$out
+    [[ $out != "$ours" ]] || kept=A
+    case $want in
+        yes)
+            { : </dev/tty; } 2>/dev/null || die "merge: --interactive needs a terminal, and /dev/tty cannot be opened"
+            ask=1
+            ;;
+        auto) ! { : </dev/tty; } 2>/dev/null || ask=1 ;;
+    esac
+    merge_load b "$base" "$shown (common ancestor)" || { say "merge: $ERR"; bad=1; }
+    merge_load o "$ours" "$shown (A)" || { say "merge: $ERR"; bad=1; }
+    merge_load t "$theirs" "$shown (B)" || { say "merge: $ERR"; bad=1; }
+    ((!bad)) || die "merge: nothing was merged, and $kept is as it was"
+    merge_tables
+    find_dups
+    if ((KCONF || ${#CONF[@]} || ${#DUPS[@]})); then
+        if ((!ask)); then merge_report; exit 1; fi
+        rc=0
+        { merge_ask; } </dev/tty >/dev/tty 2>&1 || rc=$?
+        ((rc == 0)) || die "merge: given up; nothing was merged, and $kept is as it was"
+    fi
+    T_NICK=() T_NOTE=() NICK_TO_ID=() T_ORDER=()
+    for id in ${M_IDS[@]+"${M_IDS[@]}"}; do
+        v=${M_VAL[$id]-}
+        [[ -n $v ]] || continue
+        ensure_entry "$id"
+        T_NICK[$id]=${v%%"$nl"*} T_NOTE[$id]=${v#*"$nl"}
+        [[ -z ${T_NICK[$id]} ]] || NICK_TO_ID[${T_NICK[$id]}]=$id
+    done
+    file_key=$MKEY
+    write_table "$out" "${X_FORM[o]}" || die "merge: $ERR; $kept is as it was"
+    how="signed with and encrypted to $MKEY"
+    [[ ${X_FORM[o]} != plain ]] || how="signed with $MKEY, in plain text"
+    tell "merged $shown: $how"
+}
+
+# ---------------------------------------------------------------------------------------------------------------------
 # The editor.
 
 SELS=() sel=0 top=0 banner_n=0 list_h=1 iw=78 lw=77 resized=0 msg='' dirty=0 rows=24 cols=80 saved_stty='' on_screen=0
@@ -1880,7 +2483,7 @@ manager() {
     local cmd=${1-edit}
     here_note
     (($# == 0)) || shift
-    trap 'unlock; screen_off; menu_restore; temp_home_gone' EXIT
+    trap 'unlock; screen_off; menu_restore; temp_home_gone; merge_tmp_gone' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
@@ -1893,6 +2496,8 @@ manager() {
         install) cmd_install "$@" ;;
         uninstall) cmd_uninstall "$@" ;;
         status) cmd_status "$@" ;;
+        merge) cmd_merge "$@" ;;
+        show) cmd_show "$@" ;;
         version | --version) echo "gpgnick $VERSION" ;;
         help | -h | --help) usage ;;
         *) usage >&2; exit 2 ;;

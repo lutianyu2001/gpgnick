@@ -23,6 +23,7 @@ cleanup() {
     GNUPGHOME=$T/g4 gpgconf --kill gpg-agent 2>/dev/null
     GNUPGHOME=$T/g5 gpgconf --kill gpg-agent 2>/dev/null
     GNUPGHOME=$T/g6 gpgconf --kill gpg-agent 2>/dev/null
+    GNUPGHOME=$T/g7 gpgconf --kill gpg-agent 2>/dev/null
     rm -rf "$T"
 }
 trap cleanup EXIT
@@ -372,6 +373,606 @@ $H "$N" uninstall --no-rc >/dev/null 2>&1
 rm -f "$LD/gpg"; mkdir -p "$LB"; echo 'not ours' >"$LB/gpgnick"
 $H "$N" install --no-rc >/dev/null 2>&1 && bad "install: leaves a gpgnick that is not its own" ||
     ok "install: leaves a gpgnick that is not its own"
+
+# --- git: show and merge, on files of any name, never gpgnick's own
+MG=$T/mg
+mkdir -p "$MG"
+mgn() { _f=$MG/$1.gpg; shift; GPGNICK_FILE=$_f "$N" "$@" 2>&1; }
+# side NAME KEY OPTIONS: a copy of the base as NAME.gpg, with KEY set so
+side() { cp "$MG/base.gpg" "$MG/$1.gpg"; _s=$1; shift; mgn "$_s" set "$@" >/dev/null; }
+# mtext FILE: what a file of $MG holds, but for the first comment; sum FILE: its checksum
+mtext() { gpg -q -d "$MG/$1" 2>/dev/null | grep -v '^# gpgnick'; }
+sum() { cksum <"$MG/$1"; }
+# mrg ARGS: gpgnick merge, never asking, with nothing to read
+mrg() { "$N" merge --no-interactive "$@" </dev/null 2>&1; }
+own=$(cksum <"$GPGNICK_FILE")
+FAKE1=0123456789ABCDEF0123456789ABCDEF01234567 FAKE2=89ABCDEF0123456789ABCDEF0123456789ABCDEF
+mgn base key Alice >/dev/null
+mgn base set "$A" --nick alice --note main >/dev/null
+mgn base set "$B" --nick bob >/dev/null
+mgn base set "$AS" --nick sigkey >/dev/null
+
+# keys changed on each side
+side o1 "$B" --nick bobby
+side t1 "$A" --note 'new note'
+out=$(mrg "$MG/base.gpg" "$MG/o1.gpg" "$MG/t1.gpg" nicks.gpg); rc=$?
+expect "merge: keys changed on each side, merged" 0 "$rc"
+expect "merge: both changes are in, in A's order" "# key: $A
+$A,alice,new note
+$B,bobby,
+$AS!,sigkey," "$(mtext o1.gpg)"
+contains "merge: the result is signed good" "signature:   good" "$(GPGNICK_FILE=$MG/o1.gpg "$N" status 2>&1)"
+lacks "merge: and still encrypted" "# key:" "$(cat "$MG/o1.gpg")"
+expect "merge: every line it prints starts with [gpgnick]" "" "$(printf '%s\n' "$out" | grep -v '^\[gpgnick\] ')"
+[ -z "$(find "$MG" -name '*.tmp')" ] && ok "merge: no temporary file is left" || bad "merge: no temporary file is left"
+# -o: the result elsewhere
+side o2 "$B" --nick bobby
+side t2 "$A" --note 'new note'
+before=$(sum o2.gpg)
+mrg -o "$MG/out2.gpg" "$MG/base.gpg" "$MG/o2.gpg" "$MG/t2.gpg" >/dev/null; rc=$?
+expect "merge: -o, merged" 0 "$rc"
+expect "merge: -o leaves A as it was" "$before" "$(sum o2.gpg)"
+contains "merge: and has the result there" "$A,alice,new note" "$(mtext out2.gpg)"
+# the same change on both sides; deleting what the other side left alone; new keys on each side, A's first
+side o3 "$B" --nick same
+side t3 "$B" --nick same
+mrg "$MG/base.gpg" "$MG/o3.gpg" "$MG/t3.gpg" >/dev/null
+expect "merge: the same change on both sides, once" 1 "$(mtext o3.gpg | grep -c ",same,")"
+side o4 "$B" --nick ''
+cp "$MG/base.gpg" "$MG/t4.gpg"
+mrg "$MG/base.gpg" "$MG/o4.gpg" "$MG/t4.gpg" >/dev/null; rc=$?
+expect "merge: deleted here, left alone there, merged" 0 "$rc"
+lacks "merge: and deleted" "$B" "$(mtext o4.gpg)"
+cp "$MG/base.gpg" "$MG/o4.gpg"
+side t4 "$B" --nick ''
+mrg "$MG/base.gpg" "$MG/o4.gpg" "$MG/t4.gpg" >/dev/null
+lacks "merge: left alone here, deleted there, deleted" "$B" "$(mtext o4.gpg)"
+side o4 "$FAKE1" --nick other1
+side t4 "$FAKE2" --nick other2
+mrg "$MG/base.gpg" "$MG/o4.gpg" "$MG/t4.gpg" >/dev/null
+expect "merge: keys this keyring lacks are entries too, A's first" "$FAKE1,other1,
+$FAKE2,other2," "$(mtext o4.gpg | tail -n 2)"
+
+# what no rule decides: nothing written, and said which key and how to go on
+side o5 "$A" --nick a1
+side t5 "$A" --nick a2
+before=$(sum o5.gpg)
+out=$(mrg "$MG/base.gpg" "$MG/o5.gpg" "$MG/t5.gpg" nicks.gpg); rc=$?
+expect "merge: the same key changed differently on both sides, refused" 1 "$rc"
+expect "merge: and A is as it was" "$before" "$(sum o5.gpg)"
+contains "merge: it names the key" "$A  Alice <alice@invalid>" "$out"
+contains "merge: and what each side has" "A: nickname %a1, note: main" "$out"
+contains "merge: of both" "B: nickname %a2, note: main" "$out"
+contains "merge: and the ancestor" "common ancestor: nickname %alice, note: main" "$out"
+contains "merge: and how to decide" "git mergetool --tool=gpgnick nicks.gpg" "$out"
+expect "merge: every line of that starts with [gpgnick]" "" "$(printf '%s\n' "$out" | grep -v '^\[gpgnick\] ')"
+side o5 "$B" --nick ''
+side t5 "$B" --note n
+before=$(sum o5.gpg)
+mrg "$MG/base.gpg" "$MG/o5.gpg" "$MG/t5.gpg" >/dev/null && bad "merge: deleted on one side, changed on the other, refused" ||
+    ok "merge: deleted on one side, changed on the other, refused"
+expect "merge: and A is as it was" "$before" "$(sum o5.gpg)"
+side o5 "$B" --nick shared
+side t5 "$AS" --nick shared
+before=$(sum o5.gpg)
+out=$(mrg "$MG/base.gpg" "$MG/o5.gpg" "$MG/t5.gpg"); rc=$?
+expect "merge: a nickname that two keys would have, refused" 1 "$rc"
+contains "merge: it names the nickname" "%shared" "$out"
+contains "merge: and the keys" "$AS!  Alice <alice@invalid>" "$out"
+expect "merge: and A is as it was, again" "$before" "$(sum o5.gpg)"
+
+# no ancestor: an empty one, and what is in neither is not in the other's way
+: >"$MG/empty"
+mgn e1 key Alice >/dev/null
+mgn e1 set "$B" --nick bobby >/dev/null
+mgn e2 key Alice >/dev/null
+mgn e2 set "$A" --nick alice >/dev/null
+mrg "$MG/empty" "$MG/e1.gpg" "$MG/e2.gpg" >/dev/null; rc=$?
+expect "merge: an empty ancestor, merged" 0 "$rc"
+expect "merge: with what both have, A's first" "$B,bobby,
+$A,alice," "$(mtext e1.gpg | grep -v '^# key')"
+mgn e3 key Alice >/dev/null
+mgn e3 set "$B" --nick other >/dev/null
+mrg "$MG/empty" "$MG/e1.gpg" "$MG/e3.gpg" >/dev/null && bad "merge: an empty ancestor, one key two ways, refused" ||
+    ok "merge: an empty ancestor, one key two ways, refused"
+
+# every side must be signed by its own key: not unsigned, nor changed, nor unreadable
+gpg -q -d "$MG/base.gpg" 2>/dev/null >"$MG/raw.txt"
+gpg --batch --yes -q --trust-model always -e -r "$A" -o "$MG/unsigned.gpg" "$MG/raw.txt"
+for bad_side in raw.txt unsigned.gpg; do
+    before=$(sum "$bad_side")
+    out=$(mrg "$MG/base.gpg" "$MG/$bad_side" "$MG/t1.gpg" nicks.gpg); rc=$?
+    expect "merge: A [$bad_side] not signed, refused" 1 "$rc"
+    contains "merge: and said which side and why" "nicks.gpg (A) cannot be trusted: it is not signed" "$out"
+    expect "merge: and it is as it was" "$before" "$(sum "$bad_side")"
+    contains "merge: B [$bad_side] not signed, refused" "nicks.gpg (B) cannot be trusted: it is not signed" \
+        "$(mrg "$MG/base.gpg" "$MG/t1.gpg" "$MG/$bad_side" nicks.gpg)"
+    contains "merge: the ancestor [$bad_side] not signed, refused" "nicks.gpg (common ancestor) cannot be trusted" \
+        "$(mrg "$MG/$bad_side" "$MG/o1.gpg" "$MG/t1.gpg" nicks.gpg)"
+done
+contains "merge: a file that is not there, refused" "(A) cannot be read: no such file" \
+    "$(mrg "$MG/base.gpg" "$MG/nothing" "$MG/t1.gpg" nicks.gpg)"
+# plain text, signed: read and written as it is
+mgn pb key Alice --plain >/dev/null
+mgn pb set "$A" --nick alice --note main >/dev/null
+mgn pb set "$B" --nick bob >/dev/null
+cp "$MG/pb.txt" "$MG/po.txt"
+cp "$MG/pb.txt" "$MG/pt.txt"
+mgn po set "$B" --nick bobby >/dev/null
+mgn pt set "$A" --note 'new note' >/dev/null
+mrg "$MG/pb.txt" "$MG/po.txt" "$MG/pt.txt" >/dev/null; rc=$?
+expect "merge: signed plain text, merged" 0 "$rc"
+expect "merge: with both changes" "$A,alice,new note
+$B,bobby," "$(gpg -q -d "$MG/po.txt" 2>/dev/null | grep -v '^#')"
+contains "merge: and still plain text, signed" "BEGIN PGP SIGNED MESSAGE" "$(cat "$MG/po.txt")"
+contains "merge: signed good" "signature:   good" "$(GPGNICK_FILE=$MG/po.gpg "$N" status 2>&1)"
+sed 's/,bob,/,bab,/' "$MG/pt.txt" >"$MG/tampered.txt"
+contains "merge: a changed plain text, refused" "(B) cannot be trusted: its signature is bad" \
+    "$(mrg "$MG/pb.txt" "$MG/po.txt" "$MG/tampered.txt" nicks.gpg)"
+# the command line
+"$N" merge >/dev/null 2>&1; rc=$?
+expect "merge: with no arguments, usage" 2 "$rc"
+"$N" merge a b >/dev/null 2>&1; rc=$?
+expect "merge: with two files, usage" 2 "$rc"
+"$N" merge --bogus a b c >/dev/null 2>&1; rc=$?
+expect "merge: with an option it does not have, usage" 2 "$rc"
+"$N" merge -o >/dev/null 2>&1; rc=$?
+expect "merge: -o without a file, usage" 2 "$rc"
+"$N" show >/dev/null 2>&1; rc=$?
+expect "show: with no file, usage" 2 "$rc"
+# show: the text, so that git diff goes line by line
+expect "show: the text the file holds" "$(gpg -q -d "$MG/base.gpg" 2>/dev/null)" "$("$N" show "$MG/base.gpg")"
+expect "show: signed plain text too" "$(gpg -q -d "$MG/pb.txt" 2>/dev/null)" "$("$N" show "$MG/pb.txt")"
+out=$("$N" show "$MG/raw.txt" 2>&1)
+expect "show: a file that cannot be trusted says so first" "# gpgnick: cannot be trusted: it is not signed" \
+    "$(printf '%s\n' "$out" | head -n 1)"
+contains "show: and has its text" "$A,alice,main" "$out"
+expect "show: nor is a file that is not there" "# gpgnick: cannot be read: no such file" "$("$N" show "$MG/nothing")"
+GPGNICK_FILE=$T/never.gpg "$N" show "$MG/base.gpg" >/dev/null 2>&1
+GPGNICK_FILE=$T/never.gpg "$N" merge --no-interactive "$MG/base.gpg" "$MG/o2.gpg" "$MG/t2.gpg" </dev/null >/dev/null 2>&1
+[ ! -e "$T/never.gpg" ] && [ ! -e "$T/never.txt" ] && [ ! -e "$T/never.gpg.lock" ] && ok "show, merge: gpgnick's own file is not made" ||
+    bad "show, merge: gpgnick's own file is not made"
+# a file key that changed: on one side only it is taken; on both, differently, refused
+mkdir -p "$T/g7" && chmod 700 "$T/g7"
+for n in K1 K2 K3; do
+    GNUPGHOME=$T/g7 gen --quick-gen-key "$n <$n@invalid>" ed25519 cert 1d
+    fp=$(GNUPGHOME=$T/g7 gpg --with-colons --list-keys "$n" | awk -F: '$1=="fpr"{print $10; exit}')
+    GNUPGHOME=$T/g7 gen --quick-add-key "$fp" cv25519 encr 1d
+    GNUPGHOME=$T/g7 gen --quick-add-key "$fp" ed25519 sign 1d
+    eval "F$n=$fp"
+done
+g7() { GNUPGHOME=$T/g7 "$@"; }
+g7 env GPGNICK_FILE="$MG/kb.gpg" "$N" key K1 >/dev/null 2>&1
+g7 env GPGNICK_FILE="$MG/kb.gpg" "$N" set "$A" --nick alice >/dev/null 2>&1
+# a file encrypted to a key that is not in this keyring: not read, by show or by merge
+out=$("$N" show "$MG/kb.gpg" 2>&1); rc=$?
+expect "show: a file that cannot be read says so" "# gpgnick: cannot be read: no secret key here can decrypt it" "$out"
+expect "show: and is no failure" 0 "$rc"
+contains "merge: a side encrypted to a key that is not here, refused" "(B) cannot be read: no secret key here can decrypt it" \
+    "$(mrg "$MG/base.gpg" "$MG/t1.gpg" "$MG/kb.gpg" nicks.gpg)"
+for n in ko kt; do cp "$MG/kb.gpg" "$MG/$n.gpg"; done
+g7 env GPGNICK_FILE="$MG/ko.gpg" "$N" key K2 >/dev/null 2>&1
+g7 env "$N" merge --no-interactive "$MG/kb.gpg" "$MG/ko.gpg" "$MG/kt.gpg" </dev/null >/dev/null 2>&1; rc=$?
+expect "merge: a file key changed on one side only, merged" 0 "$rc"
+expect "merge: and that key signs it" "# key: $FK2" "$(g7 gpg -q -d "$MG/ko.gpg" 2>/dev/null | grep '^# key')"
+cp "$MG/kb.gpg" "$MG/ko.gpg"
+g7 env GPGNICK_FILE="$MG/ko.gpg" "$N" key K2 >/dev/null 2>&1
+g7 env GPGNICK_FILE="$MG/kt.gpg" "$N" key K3 >/dev/null 2>&1
+before=$(sum ko.gpg)
+out=$(g7 env "$N" merge --no-interactive "$MG/kb.gpg" "$MG/ko.gpg" "$MG/kt.gpg" </dev/null 2>&1); rc=$?
+expect "merge: a file key changed differently on both sides, refused" 1 "$rc"
+contains "merge: it names both keys" "A names $FK2, B names $FK3" "$out"
+expect "merge: and A is as it was, a last time" "$before" "$(sum ko.gpg)"
+
+# with no terminal: not asked, whatever is the default, and --interactive refused
+if command -v setsid >/dev/null 2>&1; then
+    nt() { setsid -w "$@" </dev/null; }
+    side o6 "$A" --nick a1
+    side t6 "$A" --nick a2
+    before=$(sum o6.gpg)
+    out=$(nt "$N" merge "$MG/base.gpg" "$MG/o6.gpg" "$MG/t6.gpg" nicks.gpg 2>&1); rc=$?
+    expect "merge: with no terminal, a conflict fails" 1 "$rc"
+    contains "merge: and says so" "nothing was merged" "$out"
+    expect "merge: and leaves A as it was" "$before" "$(sum o6.gpg)"
+    nt "$N" merge "$MG/base.gpg" "$MG/o1.gpg" "$MG/t1.gpg" >/dev/null 2>&1; rc=$?
+    expect "merge: with no terminal, what merges by rule does" 0 "$rc"
+    out=$(nt "$N" merge --interactive "$MG/base.gpg" "$MG/o6.gpg" "$MG/t6.gpg" 2>&1); rc=$?
+    expect "merge: --interactive with no terminal fails" 1 "$rc"
+    contains "merge: and says why" "needs a terminal" "$out"
+fi
+
+# asked on a terminal, one conflict at a time
+if script --version 2>/dev/null | grep -q util-linux; then
+    k() { sleep 0.4; printf "$1"; }
+    # from a directory of its own: gpgnick keeps a private copy for an editor outside the current directory
+    mkdir -p "$MG/work"
+    mtui() { timeout 60 script -qefc "stty rows 30 cols 100; cd $MG/work && $*" /dev/null >"$MG/tui.out" 2>&1; }
+    plain_out() { sed "s/$(printf '\033')\[[0-9;?]*[a-zA-Z]//g; s/$(printf '\r')//g" "$MG/tui.out"; }
+    mkconf() { side o7 "$A" --nick a1; side t7 "$A" --nick a2; }
+    mkconf
+    { sleep 1.5; k '\r'; k '\033[B'; k '\r'; sleep 1.5; } | mtui "$N" merge --interactive "$MG/base.gpg" "$MG/o7.gpg" "$MG/t7.gpg" nicks.gpg
+    contains "merge: asked about the key, the two sides shown" "A: nickname %a1, note: main" "$(plain_out)"
+    contains "merge: and the ancestor, and the key" "common ancestor: nickname %alice, note: main" "$(plain_out)"
+    contains "merge: B taken" "$A,a2,main" "$(mtext o7.gpg)"
+    contains "merge: and signed good" "signature:   good" "$(GPGNICK_FILE=$MG/o7.gpg "$N" status 2>&1)"
+    mkconf
+    { sleep 1.5; k '\r'; k '\r'; sleep 1.5; } | mtui "$N" merge --interactive "$MG/base.gpg" "$MG/o7.gpg" "$MG/t7.gpg" nicks.gpg
+    contains "merge: A taken" "$A,a1,main" "$(mtext o7.gpg)"
+    mkconf
+    { sleep 1.5; k '\r'; k '\033[B'; k '\033[B'; k '\r'; k '\025bad nick\r'; k '\025mine\r'; k '\025my note\r'; sleep 1.5; } |
+        mtui "$N" merge --interactive "$MG/base.gpg" "$MG/o7.gpg" "$MG/t7.gpg" nicks.gpg
+    contains "merge: a nickname typed in" "$A,mine,my note" "$(mtext o7.gpg)"
+    contains "merge: one that cannot be a nickname is explained" "a nickname is letters" "$(plain_out)"
+    mkconf
+    { sleep 1.5; k '\r'; k '\033[B'; k '\033[B'; k '\r'; k '\025bob\r'; k '\025mine\r'; k '\025\r'; sleep 1.5; } |
+        mtui "$N" merge --interactive "$MG/base.gpg" "$MG/o7.gpg" "$MG/t7.gpg" nicks.gpg
+    contains "merge: a nickname that is another key's is refused" "bob is already the nickname of $B" "$(plain_out)"
+    contains "merge: and the entry cleared by an empty one" "$A,mine," "$(mtext o7.gpg)"
+    mkconf
+    before=$(sum o7.gpg)
+    { sleep 1.5; k '\r'; k '\033[B'; k '\033[B'; k '\033[B'; k '\r'; sleep 1.5; } |
+        mtui "$N" merge --interactive "$MG/base.gpg" "$MG/o7.gpg" "$MG/t7.gpg" nicks.gpg; rc=$?
+    expect "merge: given up, it fails" 1 "$rc"
+    expect "merge: and A is as it was" "$before" "$(sum o7.gpg)"
+    mkconf
+    before=$(sum o7.gpg)
+    { sleep 1.5; k '\r'; k '\033'; sleep 1.5; } | mtui "$N" merge --interactive "$MG/base.gpg" "$MG/o7.gpg" "$MG/t7.gpg" nicks.gpg; rc=$?
+    expect "merge: Esc gives up too" 1 "$rc"
+    expect "merge: and A is as it was, again" "$before" "$(sum o7.gpg)"
+    # the same nickname on two keys, each changed on one side
+    side o7 "$B" --nick shared
+    side t7 "$AS" --nick shared
+    { sleep 1.5; k '\r'; k '\033[B'; k '\r'; k 'bobnew\r'; sleep 1.5; } |
+        mtui "$N" merge --interactive "$MG/base.gpg" "$MG/o7.gpg" "$MG/t7.gpg" nicks.gpg; rc=$?
+    expect "merge: a duplicate nickname, asked about, merged" 0 "$rc"
+    expect "merge: one key keeps it, the other has a new one" "$B,bobnew,
+$AS!,shared," "$(mtext o7.gpg | grep -v "^#" | tail -n 2)"
+    # the file's key, changed differently on both sides
+    cp "$MG/kb.gpg" "$MG/ko.gpg"
+    g7 env GPGNICK_FILE="$MG/ko.gpg" "$N" key K2 >/dev/null 2>&1
+    { sleep 1.5; k '\r'; k '\033[B'; k '\r'; sleep 1.5; } |
+        mtui env GNUPGHOME="$T/g7" "$N" merge --interactive "$MG/kb.gpg" "$MG/ko.gpg" "$MG/kt.gpg" nicks.gpg
+    contains "merge: asked which key, both shown" "B: $FK3  K3 <K3@invalid>" "$(plain_out)"
+    expect "merge: and the one taken signs it" "# key: $FK3" "$(g7 gpg -q -d "$MG/ko.gpg" 2>/dev/null | grep '^# key')"
+    # the conflicts decided in an editor: a fake one, which notes the file it is given and where, then does what the
+    # test says (its action, in ED_DIR/act, with the file as $1 and the number of the run as $n)
+    cat >"$MG/ed.sh" <<'EOT'
+#!/bin/sh
+n=$(cat "$ED_DIR/n" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" >"$ED_DIR/n"
+printf '%s\n' "$1" >"$ED_DIR/path.$n"
+ls -ld "$(dirname "$1")" >"$ED_DIR/mode.$n"
+cp "$1" "$ED_DIR/given.$n"
+. "$ED_DIR/act"
+EOT
+    # blk.sh FILE [LINE]...: the first block of conflict markers in FILE, the markers too, replaced by the LINEs
+    cat >"$MG/blk.sh" <<'EOT'
+#!/bin/sh
+f=$1
+shift
+BLK=$(printf '%s\n' "$@") awk '/^<<<<<<< / && !done { if (ENVIRON["BLK"] != "") print ENVIRON["BLK"]; done = 1; skip = 1; next }
+    skip && /^>>>>>>> / { skip = 0; next } !skip' "$f" >"$f.new" && mv "$f.new" "$f"
+EOT
+    chmod +x "$MG/ed.sh" "$MG/blk.sh"
+    # edact NAME: the fake editor's notes go to $MG/NAME, and what it does is read from standard input
+    edact() { rm -rf "${MG:?}/$1"; mkdir -p "$MG/$1"; cat >"$MG/$1/act"; }
+    # edmrg NAME COMMAND...: COMMAND, a gpgnick merge, on the terminal with that fake editor
+    edmrg() { _e=$1; shift; mtui env ED_DIR="$MG/$_e" GIT_EDITOR="$MG/ed.sh" "$@"; }
+    # tmpcheck NAME N LABEL: the directory the editor was given is private, outside the repository, and gone
+    tmpcheck() {
+        _p=$(cat "$MG/$1/path.$2")
+        contains "$3: the copy is in a private directory" "drwx------" "$(cat "$MG/$1/mode.$2")"
+        case $_p in "$MG/work"/* | "$repo"/*) bad "$3: and not where gpgnick ran, nor in its repository" "$_p" ;; *) ok "$3: and not where gpgnick ran, nor in its repository" ;; esac
+        [ ! -e "$(dirname "$_p")" ] && ok "$3: and gone afterwards" || bad "$3: and gone afterwards" "$(dirname "$_p") is there"
+    }
+    mkdir -p "$MG/xdg" "$MG/tmpd" "$MG/cwd/t"
+    chmod 700 "$MG/xdg"
+    # shellcheck disable=SC2086  # the words of a command line
+    ED_MRG="$N merge --interactive $MG/base.gpg $MG/o7.gpg $MG/t7.gpg nicks.gpg"
+    # decided in the editor: asked how first; the file as git writes a conflict; the edit is the result
+    mkconf
+    edact t1 <<EOT
+sh $MG/blk.sh "\$1" "$A,edited,by hand"
+EOT
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; sleep 1.5; } | edmrg t1 env XDG_RUNTIME_DIR="$MG/xdg" $ED_MRG; rc=$?
+    expect "merge: an editor, the conflict decided there, merged" 0 "$rc"
+    contains "merge: asked first how to decide" "1 conflict. How should they be decided?" "$(plain_out)"
+    expect "merge: the value is as edited" "# key: $A
+$A,edited,by hand
+$B,bob,
+$AS!,sigkey," "$(mtext o7.gpg)"
+    contains "merge: and signed good" "signature:   good" "$(GPGNICK_FILE=$MG/o7.gpg "$N" status 2>&1)"
+    contains "merge: the editor is given a comment first" "# gpgnick: merging nicks.gpg" "$(head -n 1 "$MG/t1/given.1")"
+    expect "merge: no line before the first of the file is anything but a comment" "" "$(sed -n '1,/^# key:/p' "$MG/t1/given.1" | grep -v '^#')"
+    expect "merge: the conflict as git writes it, with the ancestor" "# key: $A
+<<<<<<< A
+$A,a1,main
+||||||| common ancestor
+$A,alice,main
+=======
+$A,a2,main
+>>>>>>> B
+$B,bob,
+$AS!,sigkey," "$(sed -n '/^# key:/,$p' "$MG/t1/given.1")"
+    case $(cat "$MG/t1/path.1") in "$MG/xdg"/gpgnick-merge.*/nicks-merge.txt) ok "merge: in \$XDG_RUNTIME_DIR first" ;; *) bad "merge: in \$XDG_RUNTIME_DIR first" "$(cat "$MG/t1/path.1")" ;; esac
+    tmpcheck t1 1 "merge"
+    # markers left in: said, with the line; asked what now; given up
+    mkconf
+    before=$(sum o7.gpg)
+    edact t2 <<'EOT'
+echo "# touched" >>"$1"
+EOT
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; k '\033[B'; k '\033[B'; k '\r'; sleep 1.5; } | edmrg t2 $ED_MRG; rc=$?
+    expect "merge: markers left in the file, given up, fails" 1 "$rc"
+    expect "merge: and A is as it was" "$before" "$(sum o7.gpg)"
+    contains "merge: the line of the marker is said" "line $(grep -n '^<<<<<<< A$' "$MG/t2/given.1" | cut -d: -f1): a conflict marker is still here" "$(plain_out)"
+    contains "merge: and asked what now" "What now?" "$(plain_out)"
+    expect "merge: the editor was run once" 1 "$(cat "$MG/t2/n")"
+    tmpcheck t2 1 "merge, given up"
+    # a nickname that cannot be one and one that is another key's: said; edited again, with what is wrong noted; merged
+    mkconf
+    edact t3 <<EOT
+if [ \$n = 1 ]; then
+    sh $MG/blk.sh "\$1" "$A,bad nick,x"
+    sed -i "s/^$B,bob,/$B,sigkey,/" "\$1"
+else
+    sed -i "s/,bad nick,x/,okay,x/; s/^$B,sigkey,/$B,bob,/" "\$1"
+fi
+EOT
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; k '\r'; sleep 1.5; } | edmrg t3 env -u XDG_RUNTIME_DIR TMPDIR="$MG/tmpd" $ED_MRG; rc=$?
+    expect "merge: faults in the edit, edited again, merged" 0 "$rc"
+    contains "merge: a nickname that cannot be one is said" "bad nick cannot be a nickname: a nickname is letters" "$(plain_out)"
+    contains "merge: and a nickname on two keys" "the nickname sigkey is also on line" "$(plain_out)"
+    expect "merge: the second edit is given the faults, each above its line" "$A,bad nick,x" \
+        "$(grep -A1 '^# problem: bad nick cannot' "$MG/t3/given.2" | tail -n 1)"
+    expect "merge: and what it fixed is the result" "# key: $A
+$A,okay,x
+$B,bob,
+$AS!,sigkey," "$(mtext o7.gpg)"
+    case $(cat "$MG/t3/path.2") in "$MG/tmpd"/gpgnick-merge.*/nicks-merge.txt) ok "merge: in \$TMPDIR without \$XDG_RUNTIME_DIR" ;; *) bad "merge: in \$TMPDIR without \$XDG_RUNTIME_DIR" "$(cat "$MG/t3/path.2")" ;; esac
+    expect "merge: the same file both times" "$(cat "$MG/t3/path.1")" "$(cat "$MG/t3/path.2")"
+    tmpcheck t3 2 "merge, edited again"
+    # more faults: lines that are not lines, a tab, the key of one that has no secret part here; given up
+    mkconf
+    before=$(sum o7.gpg)
+    edact t4 <<EOT
+sh $MG/blk.sh "\$1" "$A,fine,x"
+printf 'nonsense\nZZZ,x,y\n%s,tab,a\tb\n' "$FAKE1" >>"\$1"
+sed -i "s/^# key: .*/# key: $B/" "\$1"
+EOT
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; k '\033[B'; k '\033[B'; k '\r'; sleep 1.5; } | edmrg t4 $ED_MRG; rc=$?
+    expect "merge: more faults, given up, fails" 1 "$rc"
+    contains "merge: a line that is not ID,NICK,NOTE" ": not ID,NICK,NOTE" "$(plain_out)"
+    contains "merge: an ID that is not a fingerprint" "ZZZ is not a fingerprint" "$(plain_out)"
+    contains "merge: a control character" "it has a control character" "$(plain_out)"
+    contains "merge: a key that cannot be used" "$B is not a key whose secret part is here and that can sign and encrypt" "$(plain_out)"
+    expect "merge: and A is as it was, still" "$before" "$(sum o7.gpg)"
+    tmpcheck t4 1 "merge, faults and given up"
+    # the file left as it was gives up; so does an empty one; the directory is not in the current directory
+    mkconf
+    before=$(sum o7.gpg)
+    edact t5 <<'EOT'
+true
+EOT
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; sleep 1.5; } | edmrg t5 env -u XDG_RUNTIME_DIR TMPDIR="$MG/cwd/t" $ED_MRG; rc=$?
+    expect "merge: the file left as it was, given up, fails" 1 "$rc"
+    contains "merge: and said" "as it was, or empty: given up" "$(plain_out)"
+    expect "merge: and A is as it was, once more" "$before" "$(sum o7.gpg)"
+    tmpcheck t5 1 "merge, unchanged"
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; sleep 1.5; } | mtui cd "$MG/cwd" '&&' env ED_DIR="$MG/t5" GIT_EDITOR="$MG/ed.sh" \
+        env -u XDG_RUNTIME_DIR TMPDIR="$MG/cwd/t" $ED_MRG
+    case $(cat "$MG/t5/path.2") in /tmp/gpgnick-merge.*/nicks-merge.txt) ok "merge: not in a directory inside the current one" ;; *) bad "merge: not in a directory inside the current one" "$(cat "$MG/t5/path.2")" ;; esac
+    edact t5 <<'EOT'
+: >"$1"
+EOT
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; sleep 1.5; } | edmrg t5 $ED_MRG; rc=$?
+    expect "merge: an empty file, given up, fails" 1 "$rc"
+    expect "merge: and A is as it was, twice more" "$before" "$(sum o7.gpg)"
+    # after an error, to decide one by one instead
+    mkconf
+    edact t6 <<'EOT'
+echo "# touched" >>"$1"
+EOT
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; k '\033[B'; k '\r'; k '\033[B'; k '\r'; sleep 1.5; } | edmrg t6 $ED_MRG; rc=$?
+    expect "merge: one by one instead, after an error, merged" 0 "$rc"
+    contains "merge: with what was chosen one by one" "$A,a2,main" "$(mtext o7.gpg)"
+    tmpcheck t6 1 "merge, one by one instead"
+    # Ctrl-C while the editor runs: A as it was, the directory gone
+    mkconf
+    before=$(sum o7.gpg)
+    edact t7 <<'EOT'
+sleep 30
+EOT
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; sleep 1.5; printf '\003'; sleep 2; } | edmrg t7 $ED_MRG
+    sleep 1
+    expect "merge: Ctrl-C in the editor, A is as it was" "$before" "$(sum o7.gpg)"
+    tmpcheck t7 1 "merge, Ctrl-C"
+    # which editor: GIT_EDITOR, before VISUAL and EDITOR; without git's word, VISUAL, then EDITOR
+    for _x in git visual editor; do printf '#!/bin/sh\necho %s >>"$PREC"\n' "$_x" >"$MG/e-$_x"; chmod +x "$MG/e-$_x"; done
+    echo ': >"$1"' >>"$MG/e-git"
+    mkdir -p "$MG/nogit"
+    printf '#!/bin/sh\nexit 1\n' >"$MG/nogit/git"
+    chmod +x "$MG/nogit/git"
+    : >"$MG/prec"
+    mkconf
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; sleep 1.5; } | mtui env PREC="$MG/prec" GIT_EDITOR="$MG/e-git" VISUAL="$MG/e-visual" EDITOR="$MG/e-editor" $ED_MRG
+    expect "merge: GIT_EDITOR, before VISUAL and EDITOR" "git" "$(cat "$MG/prec")"
+    : >"$MG/prec"
+    mkconf
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; sleep 1.5; } | mtui env -u GIT_EDITOR PREC="$MG/prec" PATH="$MG/nogit:$PATH" VISUAL="$MG/e-visual" EDITOR="$MG/e-editor" $ED_MRG
+    expect "merge: with git not saying, VISUAL before EDITOR" "visual" "$(cat "$MG/prec")"
+    : >"$MG/prec"
+    mkconf
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; sleep 1.5; } | mtui env -u GIT_EDITOR -u VISUAL PREC="$MG/prec" PATH="$MG/nogit:$PATH" EDITOR="$MG/e-editor" $ED_MRG
+    expect "merge: then EDITOR" "editor" "$(cat "$MG/prec")"
+    # a nickname that two keys would have, in one block; decided there
+    side o7 "$B" --nick shared
+    side t7 "$AS" --nick shared
+    edact t8 <<EOT
+sh $MG/blk.sh "\$1" "$B,bobnew," "$AS!,shared,"
+EOT
+    # shellcheck disable=SC2086
+    { sleep 1.5; k '\033[B'; k '\r'; sleep 1.5; } | edmrg t8 $ED_MRG; rc=$?
+    expect "merge: a duplicate nickname decided in the editor, merged" 0 "$rc"
+    expect "merge: both keys' lines in one block" "<<<<<<< same nickname
+$B,shared,
+$AS!,shared,
+>>>>>>> same nickname" "$(sed -n '/^<<<<<<</,/^>>>>>>>/p' "$MG/t8/given.1")"
+    expect "merge: as edited" "# key: $A
+$A,alice,main
+$B,bobnew,
+$AS!,shared," "$(mtext o7.gpg)"
+    # the file's key in conflict, in a block of its own; decided there
+    cp "$MG/kb.gpg" "$MG/ko.gpg"
+    g7 env GPGNICK_FILE="$MG/ko.gpg" "$N" key K2 >/dev/null 2>&1
+    edact t9 <<EOT
+sh $MG/blk.sh "\$1" "# key: $FK3"
+EOT
+    { sleep 1.5; k '\033[B'; k '\r'; sleep 1.5; } |
+        edmrg t9 env GNUPGHOME="$T/g7" "$N" merge --interactive "$MG/kb.gpg" "$MG/ko.gpg" "$MG/kt.gpg" nicks.gpg
+    expect "merge: the key's conflict as a block around the line" "<<<<<<< A
+# key: $FK2
+||||||| common ancestor
+# key: $FK1
+=======
+# key: $FK3
+>>>>>>> B" "$(sed -n '/^<<<<<<</,/^>>>>>>>/p' "$MG/t9/given.1")"
+    expect "merge: and the key chosen there signs it" "# key: $FK3" "$(g7 gpg -q -d "$MG/ko.gpg" 2>/dev/null | grep '^# key')"
+fi
+
+# git: two clones that each change a key, a merge by the driver, a conflict, and git mergetool
+if command -v git >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1; then
+    G=$T/git
+    mkdir -p "$G" "$T/githome"
+    GE="env HOME=$T/githome GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t"
+    gt() { $GE git "$@"; }
+    # no terminal for what git runs, so that the driver is not asked to ask
+    # shellcheck disable=SC2086  # $GE is a command and its arguments
+    gnt() { setsid -w $GE git "$@" </dev/null; }
+    gset() { _c=$1; shift; GPGNICK_FILE=$G/$_c/nicks.gpg "$N" set "$@" >/dev/null 2>&1; gt -C "$G/$_c" commit -q -a -m "$*"; }
+    cfg() {
+        gt -C "$G/$1" config merge.gpgnick.driver "$N merge %O %A %B %P"
+        gt -C "$G/$1" config diff.gpgnick.textconv "$N show"
+        gt -C "$G/$1" config mergetool.gpgnick.cmd "$N merge --interactive -o \"\$MERGED\" \"\$BASE\" \"\$LOCAL\" \"\$REMOTE\""
+        gt -C "$G/$1" config mergetool.gpgnick.trustExitCode true
+        gt -C "$G/$1" config mergetool.keepBackup false
+    }
+    gt init -q --bare "$G/origin.git" 2>/dev/null
+    gt -C "$G/origin.git" symbolic-ref HEAD refs/heads/main
+    gt clone -q "$G/origin.git" "$G/c1" 2>/dev/null
+    gt -C "$G/c1" checkout -q -B main
+    cp "$MG/base.gpg" "$G/c1/nicks.gpg"
+    echo 'nicks.gpg merge=gpgnick diff=gpgnick' >"$G/c1/.gitattributes"
+    cfg c1
+    gt -C "$G/c1" add -A
+    gt -C "$G/c1" commit -q -m base
+    gt -C "$G/c1" push -q -u origin main 2>/dev/null
+    gt clone -q "$G/origin.git" "$G/c2" 2>/dev/null
+    cfg c2
+    gshow() { GPGNICK_FILE=$G/$1/nicks.gpg "$N" show "$G/$1/nicks.gpg"; }
+    # git diff shows a change of a nickname as a line of text
+    GPGNICK_FILE=$G/c1/nicks.gpg "$N" set "$B" --nick bobby >/dev/null 2>&1
+    out=$(gt -C "$G/c1" diff)
+    contains "git: diff shows the old line" "-$B,bob," "$out"
+    contains "git: and the new one" "+$B,bobby," "$out"
+    gt -C "$G/c1" commit -q -a -m "bob"
+    gt -C "$G/c1" push -q origin main 2>/dev/null
+    # a pull --rebase: the other clone changed another key
+    gset c2 "$A" --note cc
+    out=$(gnt -C "$G/c2" pull --rebase 2>&1); rc=$?
+    expect "git: pull --rebase, each clone changed another key, merged" 0 "$rc"
+    contains "git: with the other's change" "$B,bobby," "$(gshow c2)"
+    contains "git: and its own" "$A,alice,cc" "$(gshow c2)"
+    contains "git: signed good" "signature:   good" "$(GPGNICK_FILE=$G/c2/nicks.gpg "$N" status 2>&1)"
+    gt -C "$G/c2" push -q origin main 2>/dev/null
+    # a plain merge
+    gt -C "$G/c1" pull -q --rebase 2>/dev/null
+    gset c1 "$AS" --nick s1
+    gt -C "$G/c1" push -q origin main 2>/dev/null
+    gset c2 "$B" --note bb
+    out=$(gnt -C "$G/c2" pull --no-rebase --no-edit 2>&1); rc=$?
+    expect "git: pull, merged" 0 "$rc"
+    expect "git: with a merge commit" 1 "$(gt -C "$G/c2" log --merges --format=%H | wc -l | tr -d ' ')"
+    contains "git: and the other's change" "$AS!,s1," "$(gshow c2)"
+    contains "git: and its own" "$B,bobby,bb" "$(gshow c2)"
+    gt -C "$G/c2" push -q origin main 2>/dev/null
+    # a conflict, with no terminal: git says so, and the file is still a good one
+    gt -C "$G/c1" pull -q --rebase 2>/dev/null
+    gset c1 "$A" --nick a1
+    gt -C "$G/c1" push -q origin main 2>/dev/null
+    gset c2 "$A" --nick a2
+    out=$(gnt -C "$G/c2" pull --rebase 2>&1); rc=$?
+    expect "git: the same key changed differently, pull --rebase fails" 1 "$rc"
+    contains "git: and reports the conflict" "CONFLICT" "$out"
+    contains "git: gpgnick says which key" "$A  Alice <alice@invalid>" "$out"
+    contains "git: and how to go on" "git mergetool --tool=gpgnick nicks.gpg" "$out"
+    expect "git: the file is unmerged" "UU nicks.gpg" "$(gt -C "$G/c2" status --short | grep nicks)"
+    contains "git: the file in the clone is still signed good" "signature:   good" \
+        "$(GPGNICK_FILE=$G/c2/nicks.gpg "$N" status 2>&1)"
+    expect "git: and gives gpgnick no warning" "" "$(GPGNICK_FILE=$G/c2/nicks.gpg "$N" list 2>&1 >/dev/null)"
+    if script --version 2>/dev/null | grep -q util-linux; then
+        # git mergetool decides it, on the terminal: B, the commit being applied
+        { sleep 2; k '\r'; k '\033[B'; k '\r'; sleep 2; } |
+            timeout 60 script -qefc "cd $G/c2 && stty rows 30 cols 100 && $GE git mergetool --tool=gpgnick -y" /dev/null \
+                >"$MG/tui.out" 2>&1; rc=$?
+        expect "git: mergetool, resolved" 0 "$rc"
+        contains "git: it asked about the key" "the two sides changed this key differently" "$(plain_out)"
+        contains "git: and took the side chosen" "$A,a2,cc" "$(gshow c2)"
+        expect "git: the file is resolved" "M  nicks.gpg" "$(gt -C "$G/c2" status --short | grep nicks)"
+        gt -C "$G/c2" -c core.editor=true rebase --continue >/dev/null 2>&1; rc=$?
+        expect "git: rebase --continue, done" 0 "$rc"
+        expect "git: no backup of the file is left" "" "$(find "$G/c2" -maxdepth 1 \( -name '*.orig' -o -name '*.tmp' \))"
+        gt -C "$G/c2" push -q origin main 2>/dev/null
+        # a pull on a terminal: the driver asks, though git gives it no input
+        gt -C "$G/c1" pull -q --rebase 2>/dev/null
+        gset c1 "$B" --note x1
+        gt -C "$G/c1" push -q origin main 2>/dev/null
+        gset c2 "$B" --note x2
+        { sleep 2; k '\r'; k '\r'; sleep 2; } |
+            timeout 60 script -qefc "cd $G/c2 && stty rows 30 cols 100 && $GE GIT_MERGE_AUTOEDIT=no git pull --no-rebase" /dev/null \
+                >"$MG/tui.out" 2>&1; rc=$?
+        expect "git: pull on a terminal, the driver asks, merged" 0 "$rc"
+        contains "git: it asked" "the two sides changed this key differently" "$(plain_out)"
+        contains "git: and took A" "$B,bobby,x2" "$(gshow c2)"
+        # git mergetool, decided in the editor: the plain text is never in the working tree
+        gt -C "$G/c2" push -q origin main 2>/dev/null
+        gt -C "$G/c1" pull -q --rebase 2>/dev/null
+        gset c1 "$B" --nick b1
+        gt -C "$G/c1" push -q origin main 2>/dev/null
+        gset c2 "$B" --nick b2
+        gnt -C "$G/c2" pull --rebase >/dev/null 2>&1
+        mkdir -p "$G/c2/scratch"
+        edact e2e <<EOT
+sh $MG/blk.sh "\$1" "$B,edited,in the editor"
+EOT
+        { sleep 2; k '\033[B'; k '\r'; sleep 2; } |
+            timeout 60 script -qefc "cd $G/c2 && stty rows 30 cols 100 && $GE env -u XDG_RUNTIME_DIR TMPDIR=$G/c2/scratch ED_DIR=$MG/e2e GIT_EDITOR=$MG/ed.sh git mergetool --tool=gpgnick -y" /dev/null \
+                >"$MG/tui.out" 2>&1; rc=$?
+        expect "git: mergetool, decided in the editor, resolved" 0 "$rc"
+        contains "git: it was asked how" "How should they be decided?" "$(plain_out)"
+        contains "git: and has what was edited" "$B,edited,in the editor" "$(gshow c2)"
+        expect "git: the file is resolved, again" "M  nicks.gpg" "$(gt -C "$G/c2" status --short | grep nicks)"
+        case $(cat "$MG/e2e/path.1") in "$G/c2"/*) bad "git: the editor's copy is outside the repository" "$(cat "$MG/e2e/path.1")" ;; /tmp/gpgnick-merge.*) ok "git: the editor's copy is outside the repository" ;; *) bad "git: the editor's copy is outside the repository" "$(cat "$MG/e2e/path.1")" ;; esac
+        [ ! -e "$(dirname "$(cat "$MG/e2e/path.1")")" ] && ok "git: and gone afterwards" || bad "git: and gone afterwards"
+        expect "git: no plain text of the file is in the working tree" "" "$(grep -rl 'ID,NICK,NOTE' "$G/c2" --exclude-dir=.git)"
+        gt -C "$G/c2" -c core.editor=true rebase --continue >/dev/null 2>&1; rc=$?
+        expect "git: rebase --continue, done, again" 0 "$rc"
+    fi
+    expect "git, show, merge: gpgnick's own file is as it was" "$own" "$(cksum <"$GPGNICK_FILE")"
+fi
 
 # --- the editor, through a pseudo-terminal
 if script --version 2>/dev/null | grep -q util-linux; then
