@@ -1042,6 +1042,18 @@ if script --version 2>/dev/null | grep -q util-linux; then
     lacks "editor: 60 columns, no Created" "Created" "$(cat "$T/tui.out")"
     contains "editor: 60 columns, the nickname on a line of its own" "$(printf '\033[K')│           %enc" \
         "$(cat "$T/tui.out")"
+    # a note too long for its place: cut with … in the list, and in the details wrapped on at most 3 lines, the last
+    # ending in …; the box's side after a … goes in its column by itself
+    long=$(seq -s ' word' 1 60)
+    "$N" set %sig --note "$long" 2>/dev/null
+    { sleep 1; k '\033[B'; k '\033[B'; sleep 0.5; k '\033'; sleep 0.5; } |
+        timeout 30 script -qefc "stty rows 30 cols 60; NO_COLOR=1 $N" /dev/null >"$T/tui.out" 2>&1
+    contains "editor: a cut line ends in …, the box's side in its column" "… $(printf '\033[60G')│" "$(cat "$T/tui.out")"
+    contains "editor: the details wrap the note" "│ note: 1 word2 word3" "$(cat "$T/tui.out")"
+    lacks "editor: on 3 lines, not all of it" "word60" "$(cat "$T/tui.out")"
+    expect "editor: and the list and the details both cut it" 2 \
+        "$(sed "s/$(printf '\033')\[[0-9;?]*[a-zA-Z]/\n/g" "$T/tui.out" | grep -c 'word.*… $')"
+    "$N" set %sig --note fixed 2>/dev/null
     # small: the labels stay at the top of the list, written once, while the list scrolls under them (the list has three
     # lines, the key last selected on the last of them)
     { sleep 1; k '\033[B'; k '\033[B'; k '\033[B'; k '\033[B'; k '\033'; sleep 0.5; } |

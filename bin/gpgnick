@@ -1978,6 +1978,10 @@ if [[ -z ${NO_COLOR+x} && ${TERM-} != dumb ]]; then
 else
     C_TITLE='' C_HDR='' C_SEL='' C_BAD='' C_ERR='' C_NICK='' C_KEY='' C_WARN='' C_DIM='' C_OFF='' C_INFO='' C_ICON='' C_BOX='' C_WBAN='' C_WICON=''
 fi
+# C_CUT: the … where text is cut off, in reverse video as a terminal's other cut marks are (readline's and nano's
+# < and >, which say the text scrolls; nothing here scrolls, so it is …, its full text in the note field or the details)
+C_CUT=''
+[[ -z $C_OFF ]] || C_CUT=$'\e[7m'
 
 # clip TEXT COLS: TEXT cut to at most COLS columns, never in the middle of a character, into CLIPPED, and the columns
 # that takes into W; disp_width TEXT: the columns all of TEXT takes, into W. A character is two columns when it is East
@@ -2024,6 +2028,23 @@ clip() {
 }
 disp_width() { clip "$1" 2147483647; }
 
+# clip_mark TEXT COLS [CUT]: as clip, but where TEXT does not fit in COLS (or CUT is 1) it is cut two columns short and
+# ends in …, and CUT is 1. A terminal draws … one column wide or two, so W counts it as one and a box's side after it
+# goes in its column by itself (boxed's CUT); a column to spare is then blank.
+clip_mark() {
+    CUT=${3-0}
+    if ((!CUT)); then
+        disp_width "$1"
+        if ((W <= $2)); then CLIPPED=$1; return; fi
+        CUT=1
+    fi
+    clip "$1" $(($2 - 2))
+    CLIPPED+=… W=$((W + 1))
+}
+
+# cut_color TEXT STYLE: TEXT with the … clip_mark ended it in, in C_CUT, STYLE again after it, into CLIPPED.
+cut_color() { CLIPPED=${1%…}${C_CUT}…${C_OFF}$2; }
+
 # LN_ROW and LN_PART: the list's lines, top to bottom: each row's own (part 0) and, with two-line rows, a key or
 # subkey's nickname and note under it (part 2), when it has either. LN_OF: each row's own line. Made again when the
 # rows change from one to two lines or back (lines_for), or a nickname or note changes (lines_for=''). A key's line is
@@ -2045,23 +2066,41 @@ build_lines() {
     nlines=${#LN_ROW[@]} lines_for=$1
 }
 
-# R_CACHE and R_CW: each row's line as last cut for a width, and its columns; measuring UTF-8 a character at a time is
-# slow, and the rows do not change while moving. Cleared when a note or a nickname changes.
-declare -A R_CACHE=() R_CW=()
+# R_CACHE, R_CW and R_CUT: each row's line as last cut for a width, its columns and whether it was cut; measuring UTF-8
+# a character at a time is slow, and the rows do not change while moving. Cleared when a note or a nickname changes.
+declare -A R_CACHE=() R_CW=() R_CUT=()
 
 # row_line I [PART]: row I (PART as for row_text) as one line cut to the list's width (lw: the inside of its box, but
-# for a space on the left), its columns into ROW_W, into LINE.
+# for a space on the left), its columns into ROW_W, into LINE; ROW_CUT 1 when it was cut (clip_mark).
 row_line() {
     local key="$1,${2-},$lw"
     if [[ -n ${R_CACHE[$key]+x} ]]; then
-        LINE=${R_CACHE[$key]} ROW_W=${R_CW[$key]}
+        LINE=${R_CACHE[$key]} ROW_W=${R_CW[$key]} ROW_CUT=${R_CUT[$key]}
         return
     fi
     row_text "$1" "${2-}"
-    disp_width "$LINE"
-    if ((W > lw)); then clip "$LINE" "$lw"; LINE=$CLIPPED; disp_width "$LINE"; fi
-    ROW_W=$W
-    R_CACHE[$key]=$LINE R_CW[$key]=$ROW_W
+    clip_mark "$LINE" "$lw"
+    LINE=$CLIPPED ROW_W=$W ROW_CUT=$CUT
+    R_CACHE[$key]=$LINE R_CW[$key]=$ROW_W R_CUT[$key]=$ROW_CUT
+}
+
+# note_lines: how many lines the details give a note: as many as the longest note here takes, wrapped to the box, at
+# most 3, so that the list keeps its height while moving; into NOTE_H. Worked out again when the box's width or a note
+# changes (note_h_for).
+note_h_for='' NOTE_H=1
+note_lines() {
+    local n
+    [[ $note_h_for != "$iw" ]] || return 0
+    NOTE_H=1
+    for n in ${T_NOTE[@]+"${T_NOTE[@]}"}; do
+        ((NOTE_H < 3)) || break
+        disp_width " note: $n"
+        ((W > iw)) || continue
+        wrap_words "note: ${n//[[:cntrl:]]/?}" $((iw - 1))
+        ((${#WRAPPED[@]} <= NOTE_H)) || NOTE_H=${#WRAPPED[@]}
+    done
+    ((NOTE_H <= 3)) || NOTE_H=3
+    note_h_for=$iw
 }
 
 screen_on() {
@@ -2142,13 +2181,15 @@ wrap_words() {
     [[ -z $line ]] || WRAPPED+=("$line")
 }
 
-# boxed TEXT W [STYLE]: TEXT, W columns of it, between the sides of a box as wide as the screen, padded to its inside
-# (iw) in STYLE, into BOXED; box_rule LEFT RIGHT: a box's top or bottom, into BOXED.
+# boxed TEXT W [STYLE [CUT]]: TEXT, W columns of it, between the sides of a box as wide as the screen, padded to its
+# inside (iw) in STYLE, into BOXED; with CUT 1 (TEXT ends in clip_mark's …) the right side is put in its column by
+# itself. box_rule LEFT RIGHT: a box's top or bottom, into BOXED.
 boxed() {
-    local pad=$((iw - $2))
+    local pad=$((iw - $2)) side=''
     ((pad > 0)) || pad=0
     printf -v pad '%*s' "$pad" ''
-    BOXED="${C_BOX}│${C_OFF}${3-}$1${3-}${pad}${C_OFF}${C_BOX}│${C_OFF}"
+    ((${4-0} == 0)) || side=$'\e['"$((iw + 2))G"
+    BOXED="${C_BOX}│${C_OFF}${3-}$1${3-}${pad}${C_OFF}${side}${C_BOX}│${C_OFF}"
 }
 box_rule() {
     local rule
@@ -2157,7 +2198,7 @@ box_rule() {
 }
 
 draw() {
-    local listh i j cur curl curend two line pad id prim base nick restore mark lstart lnote rule ROW_W
+    local listh i j cur curl curend two line pad id prim base nick restore mark lstart lnote rule ROW_W ROW_CUT tcut
     local part
     local -a banner warnb parts foot keys colh
     term_size
@@ -2198,10 +2239,12 @@ what is in it, then gpgnick key signs it." $((iw - 4))
     line=" $id  ${UID1[$prim]-}"
     disp_width "$line"
     if ((W > iw)); then
-        clip " $id" "$iw"; boxed "$CLIPPED" "$W" "$C_DIM"; foot+=("$BOXED")
+        clip_mark " $id" "$iw"; ((CUT == 0)) || cut_color "$CLIPPED" "$C_DIM"
+        boxed "$CLIPPED" "$W" "$C_DIM" "$CUT"; foot+=("$BOXED")
         line=" ${UID1[$prim]-}"
     fi
-    clip "$line" "$iw"; boxed "$CLIPPED" "$W" "$C_DIM"; foot+=("$BOXED")
+    clip_mark "$line" "$iw"; ((CUT == 0)) || cut_color "$CLIPPED" "$C_DIM"
+    boxed "$CLIPPED" "$W" "$C_DIM" "$CUT"; foot+=("$BOXED")
     if [[ -n $msg ]]; then
         wrap_words "$msg" $((iw - 1))
         for ((i = 0; i < ${#WRAPPED[@]} - 1; i++)); do
@@ -2209,12 +2252,20 @@ what is in it, then gpgnick key signs it." $((iw - 4))
         done
         clip " ${WRAPPED[i]-}" "$iw"; boxed "$CLIPPED" "$W" "$C_ERR"
     else
-        line=" note: ${T_NOTE[$id]-}"
-        line=${line//[[:cntrl:]]/?}
-        clip "$line" "$iw"; line=$CLIPPED
-        lnote=' note: '
-        [[ -z $C_DIM ]] || line=${line/"$lnote"/${C_DIM}${lnote}${C_OFF}}
-        boxed "$line" "$W"
+        # the note, wrapped, on the lines note_lines gives it; … where it goes on past them
+        note_lines
+        line=${T_NOTE[$id]-}
+        wrap_words "note: ${line//[[:cntrl:]]/?}" $((iw - 1))
+        for ((i = 0; i < NOTE_H; i++)); do
+            line=" ${WRAPPED[i]-}"
+            if ((i < NOTE_H - 1 || ${#WRAPPED[@]} <= NOTE_H)); then clip_mark "$line" "$iw"; else clip_mark "$line" "$iw" 1; fi
+            line=$CLIPPED
+            ((CUT == 0)) || { cut_color "$line" ''; line=$CLIPPED; }
+            lnote=' note:'
+            ((i)) || [[ -z $C_DIM ]] || line=${line/"$lnote"/${C_DIM}${lnote}${C_OFF}}
+            boxed "$line" "$W" '' "$CUT"
+            ((i == NOTE_H - 1)) || foot+=("$BOXED")
+        done
     fi
     foot+=("$BOXED")
     box_rule └ ┘; foot+=("$BOXED")
@@ -2257,10 +2308,11 @@ what is in it, then gpgnick key signs it." $((iw - 4))
     line="gpgnick  $store"
     mark=''
     ((dirty == 0)) || { mark="  [$dirty unsaved]"; line+=$mark; }
-    clip "$line" "$cols"; line=$CLIPPED
-    disp_width "$line"; pad=$((cols - W)); ((pad > 0)) || pad=0
+    clip_mark "$line" "$cols"; line=$CLIPPED tcut=$CUT
+    pad=$((cols - W)); ((pad > 0)) || pad=0
     [[ -z $mark ]] || line=${line/"$mark"/${C_WARN}${mark}${C_TITLE}}
     [[ $SIG == good ]] || line=${line/"$store"/${C_WARN}${store}${C_TITLE}}
+    ((tcut == 0)) || { cut_color "$line" "$C_TITLE"; line=$CLIPPED; }
     printf -v pad '%*s' "$pad" ''
     FRAME+=("${C_TITLE}${line}${pad}${C_OFF}")
     box_rule ┌ ┐; FRAME+=("$BOXED")
@@ -2298,7 +2350,8 @@ what is in it, then gpgnick key signs it." $((iw - 4))
                 line=${line/"%$nick"/${C_NICK}%$nick${restore}}
             fi
         fi
-        boxed " ${base}$line" $((ROW_W + 1)) "$base"
+        ((ROW_CUT == 0)) || { cut_color "$line" "$base"; line=$CLIPPED; }
+        boxed " ${base}$line" $((ROW_W + 1)) "$base" "$ROW_CUT"
         FRAME+=("$BOXED")
     done
     box_rule └ ┘; FRAME+=("$BOXED")
@@ -2411,13 +2464,13 @@ cmd_edit() {
                 if [[ $KEY == right ]]; then
                     if edit_field "Note for ${R_KEYID[SELS[sel]]}: " "${T_NOTE[$id]-}" &&
                         [[ ${EDITED//[[:cntrl:]]/} != "${T_NOTE[$id]-}" ]]; then
-                        set_note "$id" "$EDITED"; dirty=$((dirty + 1)); R_CACHE=() R_CW=() lines_for=
+                        set_note "$id" "$EDITED"; dirty=$((dirty + 1)); R_CACHE=() R_CW=() R_CUT=() lines_for='' note_h_for=''
                     fi
                 else
                     if edit_field "Nickname for ${R_KEYID[SELS[sel]]}: %" "${T_NICK[$id]-}"; then
                         trim "$EDITED"; EDITED=${TRIMMED#%}
                         if [[ $EDITED != "${T_NICK[$id]-}" ]]; then
-                            if set_nick "$id" "$EDITED"; then dirty=$((dirty + 1)); R_CACHE=() R_CW=() lines_for=; else msg=$ERR; fi
+                            if set_nick "$id" "$EDITED"; then dirty=$((dirty + 1)); R_CACHE=() R_CW=() R_CUT=() lines_for=; else msg=$ERR; fi
                         fi
                     fi
                 fi
