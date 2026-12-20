@@ -36,7 +36,8 @@ gpgnick is one script with two roles:
 - Run as `gpgnick` (or `gpg --nick`, `gpg --nickname`), it is a terminal editor and a set of commands for the nicknames and notes.
 - Run as `gpg` or `gpg2` (a symbolic link of that name placed ahead of the real gpg on `PATH` by `gpgnick install`), it is a wrapper: each `%NICK` argument becomes the ID of the key it names, and everything is handed to the real gpg.
 
-The editor at 93 columns, the narrowest that keeps each key on one line:
+The editor at 93 columns, the narrowest that keeps each key on one line. A note too long for its column ends in `…`,
+and the details under the list show it on up to three lines:
 
 ```text
 gpgnick  /home/alice/.local/share/gpgnick/nicks.gpg
@@ -48,7 +49,7 @@ gpgnick  /home/alice/.local/share/gpgnick/nicks.gpg
 │           uid  [ultimate] Alice Example <alice@example.org>                               │
 │     ssb ed25519   100496AD0AC86C27  2028-12-18  [S]                                       │
 │     ssb cv25519   BDBB5C54CB4C3C75  2028-12-18  [E]    %backup        offline backups     │
-│ » sec   ed25519   0186074BBF486E06  2028-12-18  [SC]   %work          signs commits       │
+│ » sec   ed25519   0186074BBF486E06  2028-12-18  [SC]   %work          signs commits on t… │
 │           46921B3DDB869A9211E5F2090186074BBF486E06                                        │
 │           uid  [ultimate] Alice Example (laptop) <alice@example.org>                      │
 │     ssb cv25519   DCD444563CBA0E7D  never       [E]                                       │
@@ -60,7 +61,9 @@ gpgnick  /home/alice/.local/share/gpgnick/nicks.gpg
 └───────────────────────────────────────────────────────────────────────────────────────────┘
 ┌───────────────────────────────────────────────────────────────────────────────────────────┐
 │ 46921B3DDB869A9211E5F2090186074BBF486E06  Alice Example (laptop) <alice@example.org>      │
-│ note: signs commits                                                                       │
+│ note: signs commits on the work laptop and the build machine; kept on a hardware token in │
+│ the office drawer; renewed every second December before it expires, after which the new   │
+│ expiry goes to keys.openpgp.org and the release team gets the new fingerprint; its revoc… │
 └───────────────────────────────────────────────────────────────────────────────────────────┘
   Up/Down move   Left nickname   Right note   Enter save and quit   Esc quit without saving
 ```

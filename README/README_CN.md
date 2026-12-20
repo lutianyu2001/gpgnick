@@ -33,10 +33,10 @@ gpg --edit-key %backup
 
 gpgnick 是一个脚本，承担两种角色：
 
-- 以 `gpgnick` 运行时（或通过 `gpg --nick`、`gpg --nickname` 启动），它是用于管理昵称和备注的终端编辑器，并提供一组命令。
-- 以 `gpg` 或 `gpg2` 运行时，它是 wrapper：`gpgnick install` 会在 `PATH` 中把 `gpg` 或 `gpg2` 的同名符号链接放到真正的 gpg 之前。每个 `%NICK` 参数都会替换成该昵称所指密钥的 ID，随后所有内容都交给真正的 gpg。
+- 以 `gpgnick`（或 `gpg --nick`、`gpg --nickname`）运行时，它是一个用于管理昵称和备注的终端编辑器，并提供一组处理昵称和备注的命令。
+- 以 `gpg` 或 `gpg2` 运行时，它是 wrapper：`gpgnick install` 在 `PATH` 中真正的 gpg 之前放一个同名的符号链接 `gpg` 或 `gpg2`。wrapper 会把每个 `%NICK` 参数替换成该昵称所指密钥的 ID，再把全部内容交给真正的 gpg。
 
-编辑器在 93 列下的样子（这是每把密钥都能排在一行的最窄宽度）：
+编辑器在 93 列下的样子（这是每把密钥都能排在一行的最窄宽度）。备注太长、所在列放不下时以 `…` 结尾，列表下方的详情框最多用三行显示它：
 
 ```text
 gpgnick  /home/alice/.local/share/gpgnick/nicks.gpg
@@ -48,7 +48,7 @@ gpgnick  /home/alice/.local/share/gpgnick/nicks.gpg
 │           uid  [ultimate] Alice Example <alice@example.org>                               │
 │     ssb ed25519   100496AD0AC86C27  2028-12-18  [S]                                       │
 │     ssb cv25519   BDBB5C54CB4C3C75  2028-12-18  [E]    %backup        offline backups     │
-│ » sec   ed25519   0186074BBF486E06  2028-12-18  [SC]   %work          signs commits       │
+│ » sec   ed25519   0186074BBF486E06  2028-12-18  [SC]   %work          signs commits on t… │
 │           46921B3DDB869A9211E5F2090186074BBF486E06                                        │
 │           uid  [ultimate] Alice Example (laptop) <alice@example.org>                      │
 │     ssb cv25519   DCD444563CBA0E7D  never       [E]                                       │
@@ -60,12 +60,14 @@ gpgnick  /home/alice/.local/share/gpgnick/nicks.gpg
 └───────────────────────────────────────────────────────────────────────────────────────────┘
 ┌───────────────────────────────────────────────────────────────────────────────────────────┐
 │ 46921B3DDB869A9211E5F2090186074BBF486E06  Alice Example (laptop) <alice@example.org>      │
-│ note: signs commits                                                                       │
+│ note: signs commits on the work laptop and the build machine; kept on a hardware token in │
+│ the office drawer; renewed every second December before it expires, after which the new   │
+│ expiry goes to keys.openpgp.org and the release team gets the new fingerprint; its revoc… │
 └───────────────────────────────────────────────────────────────────────────────────────────┘
   Up/Down move   Left nickname   Right note   Enter save and quit   Esc quit without saving
 ```
 
-所有昵称都保存在同一个文件中，该文件由你选定的密钥签名，因此只有这把密钥的所有者才能写入。不是由对应密钥签名的文件不会用于替换 `%NICK`。
+昵称都存放在一个文件中，该文件由你选择的密钥签名，从而保证它只可能出自该密钥的所有者之手。文件如果没有用对应密钥签名，就不会被用来替换 `%NICK`。
 
 ## 功能特性
 
