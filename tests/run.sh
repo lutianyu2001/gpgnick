@@ -238,9 +238,9 @@ lacks "lock: and nothing was written" "locked" "$("$N" list)"
 
 # --- the editor's columns: a character is two columns when it is wide, else one
 if [ "$(LC_ALL=C.UTF-8 bash -c 'x=é; echo ${#x}' 2>/dev/null)" = 1 ]; then
-    w=$(LC_ALL=C.UTF-8 bash -c 'eval "$(sed -n "/^clip() {/,/^disp_width()/p" "$1")"
-        for t in "a—b" "€5…" "主密钥" "한국" "😀x"; do disp_width "$t"; printf "%s " "$W"; done
-        clip "主密钥abc" 5; printf "%s %s" "$CLIPPED" "$W"' _ "$N")
+    w=$(LC_ALL=C.UTF-8 bash -c 'eval "$(sed -n "/^tui_clip() {/,/^tui_width()/p" "$1")"
+        for t in "a—b" "€5…" "主密钥" "한국" "😀x"; do tui_width "$t"; printf "%s " "$TUI_W"; done
+        tui_clip "主密钥abc" 5; printf "%s %s" "$TUI_CLIPPED" "$TUI_W"' _ "$N")
     expect "columns: narrow and wide characters, and a cut" "3 3 6 4 3 主密 4" "$w"
 else
     echo "skip  columns (no C.UTF-8 locale)"

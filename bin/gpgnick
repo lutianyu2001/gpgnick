@@ -744,7 +744,7 @@ load_all() {
 unlock_with() {
     local path
     say "$store cannot be read: it is encrypted to${ENC_TO:- a key that is not here}, and no key in this keyring can decrypt it"
-    menu "[gpgnick] Unlock it with a key file?" "Yes" "No" && ((CHOICE == 0)) || return 1
+    tui_menu "[gpgnick] Unlock it with a key file?" "Yes" "No" && ((TUI_CHOICE == 0)) || return 1
     IFS= read -r -e -p "[gpgnick] Key file: " path || return 1
     [[ -n $path ]] || return 1
     # shellcheck disable=SC2088  # a "~/" typed at the prompt, which read does not expand
@@ -1135,19 +1135,19 @@ choose_key() {
     if [[ $SIG != good ]]; then
         say "$store cannot be trusted: $SIG"
         say "signing it vouches for what is in it: check that first (gpgnick list)"
-        menu_cur=1
-        menu "[gpgnick] Sign it as it is?" "Yes" "No" && ((CHOICE == 0)) || return 1
+        TUI_MENU_CUR=1
+        tui_menu "[gpgnick] Sign it as it is?" "Yes" "No" && ((TUI_CHOICE == 0)) || return 1
     fi
-    [[ $mode != plain ]] || menu_cur=1
-    menu "[gpgnick] How should the nicknames file be kept?" "Encrypted and signed: only that key can read it" \
+    [[ $mode != plain ]] || TUI_MENU_CUR=1
+    tui_menu "[gpgnick] How should the nicknames file be kept?" "Encrypted and signed: only that key can read it" \
         "Signed only, in plain text: whoever can read the file can read it" || return 1
     how=enc
-    if ((CHOICE == 1)); then
+    if ((TUI_CHOICE == 1)); then
         how=plain
         if [[ $mode != plain ]]; then
             tell "in plain text, the nicknames and notes in $pfile can be read by anyone who can read that file"
-            menu_cur=1
-            menu "[gpgnick] Keep them in plain text?" "Yes" "No" && ((CHOICE == 0)) || return 1
+            TUI_MENU_CUR=1
+            tui_menu "[gpgnick] Keep them in plain text?" "Yes" "No" && ((TUI_CHOICE == 0)) || return 1
         fi
     fi
     # a new key first, and marked at first unless one is in use: a key kept for gpgnick alone is not deleted, nor
@@ -1159,12 +1159,12 @@ choose_key() {
             names+=("${UK_NAME[i]}")
             [[ ${fprs[i]} != "$file_key" ]] || names[i + 1]+="  (in use)" start=$((i + 1))
         done
-        menu_cur=$start
-        menu "[gpgnick] Which key should sign the nicknames file?" "${names[@]}" || return 1
-        i=$((CHOICE - 1))
+        TUI_MENU_CUR=$start
+        tui_menu "[gpgnick] Which key should sign the nicknames file?" "${names[@]}" || return 1
+        i=$((TUI_CHOICE - 1))
     else
         if [[ $how == plain ]]; then tell "no key here can sign"; else tell "no key here can both sign and encrypt"; fi
-        menu "[gpgnick] Make a key just for gpgnick?" "Yes" "No" && ((CHOICE == 0)) || return 1
+        tui_menu "[gpgnick] Make a key just for gpgnick?" "Yes" "No" && ((TUI_CHOICE == 0)) || return 1
         i=-1
     fi
     [[ -n ${GPG_TTY-} ]] || { GPG_TTY=$(tty) && export GPG_TTY; }
@@ -1217,59 +1217,6 @@ make_key() {
         [[ $line == '[GNUPG:] KEY_CREATED '* ]] && MADE=${line##* }
     done <<<"$out"
     [[ -n $MADE ]]
-}
-
-# menu QUESTION OPTION...: QUESTION and the options under it, where the cursor is, the chosen one marked; Up and Down
-# (or k and j) choose, Enter takes it, Esc or Ctrl-C (which does not stop gpgnick here: its trap only marks it, and
-# read_key, waking up now and then, sees that) cancels. What was chosen, or that nothing was, then replaces the
-# options. The one marked at first is menu_cur's (then 0 again). The index taken into CHOICE; status 1 when
-# cancelled.
-menu_stty='' menu_int=0 menu_cur=0
-menu() {
-    local q=$1 n i cur=$menu_cur line
-    shift
-    local -a opts=("$@")
-    n=${#opts[@]}
-    term_size
-    menu_stty=$(stty -g) menu_int=0 menu_cur=0
-    stty -echo
-    trap 'menu_int=1' INT
-    printf '\e[?25l'
-    clip "$q" "$cols"; printf '%s\n' "$CLIPPED"
-    while :; do
-        for ((i = 0; i < n; i++)); do
-            clip "${opts[i]}" $((cols - 2))
-            if ((i == cur)); then line="${C_SEL}» $CLIPPED${C_OFF}"; else line="  $CLIPPED"; fi
-            printf '\r\e[K%s\n' "$line"
-        done
-        read_key
-        case $KEY in
-            up) ((cur = (cur + n - 1) % n)) ;;
-            down) ((cur = (cur + 1) % n)) ;;
-            enter | esc | cancel | eof) break ;;
-        esac
-        printf '\e[%dA' "$n"
-    done
-    # the question and the answer, in place of the options
-    printf '\e[%dA\r\e[J' $((n + 1))
-    if [[ $KEY == enter ]]; then line=${opts[cur]}; else line='(cancelled)'; fi
-    disp_width "$q $line"
-    if ((W <= cols)); then
-        printf '%s %s%s%s\n' "$q" "$C_NICK" "$line" "$C_OFF"
-    else
-        clip "$q" "$cols"; printf '%s\n' "$CLIPPED"
-        clip "  $line" "$cols"; printf '%s%s%s\n' "$C_NICK" "$CLIPPED" "$C_OFF"
-    fi
-    menu_restore
-    CHOICE=$cur
-    [[ $KEY == enter ]]
-}
-menu_restore() {
-    [[ -n $menu_stty ]] || return 0
-    printf '\e[?25h'
-    stty "$menu_stty"
-    menu_stty='' menu_int=0
-    trap 'exit 130' INT
 }
 
 cmd_uninstall() {
@@ -1813,9 +1760,9 @@ merge_edit() {
         done
         edit_annotate "$new"
         printf '%s' "$ANNOTATED" >"$file"
-        menu "[gpgnick] What now?" "Edit it again (what is wrong is noted in the file)" "Decide one by one instead" \
-            "Give up: nothing is written" || { merge_tmp_gone; return 1; }
-        case $CHOICE in
+        tui_menu "[gpgnick] What now?" "Edit it again (what is wrong is noted in the file)" \
+            "Decide one by one instead" "Give up: nothing is written" || { merge_tmp_gone; return 1; }
+        case $TUI_CHOICE in
             0) ;;
             1) merge_tmp_gone; return 2 ;;
             *) merge_tmp_gone; return 1 ;;
@@ -1830,10 +1777,10 @@ merge_ask() {
     local n=$((KCONF + ${#CONF[@]} + ${#DUPS[@]})) what=conflicts rc=0
     ((n != 1)) || what=conflict
     merge_editor
-    menu "[gpgnick] $shown: $n $what. How should they be decided?" "One by one, here" \
+    tui_menu "[gpgnick] $shown: $n $what. How should they be decided?" "One by one, here" \
         "In an editor ($MERGE_ED): conflict markers as in git, on a copy deleted afterwards" \
         "Give up: nothing is written" || return 1
-    case $CHOICE in
+    case $TUI_CHOICE in
         0) merge_ask_each ;;
         1)
             merge_edit || rc=$?
@@ -1854,8 +1801,9 @@ merge_ask_each() {
         tell "$shown: the two sides sign the file with different keys${X_KEY[b]:+ (before: ${X_KEY[b]})}:"
         key_line "${X_KEY[o]}"; opts=("A: $KL")
         key_line "${X_KEY[t]}"; opts+=("B: $KL")
-        menu "[gpgnick] Which key should sign the merged file?" "${opts[@]}" "Give up: nothing is written" || return 1
-        case $CHOICE in 0) MKEY=${X_KEY[o]} ;; 1) MKEY=${X_KEY[t]} ;; *) return 1 ;; esac
+        tui_menu "[gpgnick] Which key should sign the merged file?" "${opts[@]}" "Give up: nothing is written" ||
+            return 1
+        case $TUI_CHOICE in 0) MKEY=${X_KEY[o]} ;; 1) MKEY=${X_KEY[t]} ;; *) return 1 ;; esac
     fi
     for ((i = 0; i < ${#CONF[@]}; i++)); do
         id=${CONF[i]}
@@ -1866,9 +1814,9 @@ merge_ask_each() {
         side_val o "$id"; val_text "$VAL"; opts=("A: $VT"); printf '      A: %s\n' "$VT"
         side_val t "$id"; val_text "$VAL"; opts+=("B: $VT"); printf '      B: %s\n' "$VT"
         while :; do
-            menu "[gpgnick] What should the merged file have for it?" "${opts[@]}" \
+            tui_menu "[gpgnick] What should the merged file have for it?" "${opts[@]}" \
                 "Another nickname and note (empty both: none)" "Give up: nothing is written" || return 1
-            case $CHOICE in
+            case $TUI_CHOICE in
                 0) side_val o "$id"; M_VAL[$id]=$VAL; break ;;
                 1) side_val t "$id"; M_VAL[$id]=$VAL; break ;;
                 2) side_val o "$id"; ask_entry "$id" "$VAL" && break ;;
@@ -1884,9 +1832,9 @@ merge_ask_each() {
         opts=()
         for id in "${ids[@]}"; do key_line "$id"; opts+=("$KL"); done
         printf '    %s\n' "${opts[@]}"
-        menu "[gpgnick] Which key keeps %$n?" "${opts[@]}" "Give up: nothing is written" || return 1
-        ((CHOICE < ${#ids[@]})) || return 1
-        keeper=${ids[CHOICE]}
+        tui_menu "[gpgnick] Which key keeps %$n?" "${opts[@]}" "Give up: nothing is written" || return 1
+        ((TUI_CHOICE < ${#ids[@]})) || return 1
+        keeper=${ids[TUI_CHOICE]}
         for id in "${ids[@]}"; do
             [[ $id != "$keeper" ]] || continue
             short=${id%!}
@@ -1956,47 +1904,72 @@ cmd_merge() {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
-# The editor.
+# The terminal interface.
 
-SELS=() sel=0 top=0 banner_n=0 list_h=1 iw=78 lw=77 resized=0 msg='' dirty=0 rows=24 cols=80 saved_stty='' on_screen=0
+# >>> tui --------------------------------------------------------------------------------------------------------------
+# A terminal interface in bash 4.2 or later: the screen, its size, the columns text takes, boxes, a frame painted in
+# one go, keys, a one-line field and a menu. Nothing in this region knows the program around it: the program builds each
+# frame in TUI_FRAME from these and calls tui_paint. Functions are tui_*, variables TUI_*; a function hands its result
+# back in the variables its comment names, never on standard output, so that drawing a frame starts no subshell. Each
+# function's comment names the others it needs (needs:).
 
-# Colors: none when NO_COLOR is set or TERM is dumb (the editor runs on a terminal only). 256 of them when the terminal
-# says it has them, else the 8. An escape takes no columns, so text is measured, cut and padded before it is colored.
+# Styles: none when NO_COLOR is set or TERM is dumb. TUI_COLORS is 256, 8 or 0, for the program to choose its own styles
+# by. TUI_OFF ends a style, TUI_MARK is the reverse video of a cut mark (tui_mark_style), TUI_BOX the sides of a box,
+# TUI_SEL and TUI_ANSWER the chosen option of tui_menu and the answer it leaves (set by the program). An escape takes no
+# columns, so text is measured, cut and padded before it is styled.
+TUI_COLORS=0 TUI_OFF='' TUI_MARK='' TUI_BOX='' TUI_SEL='' TUI_ANSWER=''
 if [[ -z ${NO_COLOR+x} && ${TERM-} != dumb ]]; then
-    if [[ ${TERM-} == *256color* || -n ${COLORTERM-} ]]; then
-        C_TITLE=$'\e[1;38;5;81m\e[48;5;236m' C_HDR=$'\e[1;38;5;75m' C_SEL=$'\e[48;5;25m\e[1;38;5;231m'
-        C_BAD=$'\e[38;5;203m' C_ERR=$'\e[1;38;5;203m' C_NICK=$'\e[38;5;114m' C_KEY=$'\e[1;38;5;222m'
-        C_WARN=$'\e[1;38;5;214m' C_DIM=$'\e[2m' C_OFF=$'\e[0m'
-        C_INFO=$'\e[22;38;5;255;48;5;24m' C_ICON=$'\e[1;38;5;153m' C_BOX=$'\e[38;5;240m'
-        C_WBAN=$'\e[22;38;5;16;48;5;220m' C_WICON=$'\e[1;38;5;16m'
-    else
-        C_TITLE=$'\e[1;36m' C_HDR=$'\e[1;34m' C_SEL=$'\e[44m\e[1;97m' C_BAD=$'\e[31m'
-        C_ERR=$'\e[1;31m' C_NICK=$'\e[32m' C_KEY=$'\e[1;33m' C_WARN=$'\e[1;33m' C_DIM=$'\e[2m'
-        C_OFF=$'\e[0m' C_INFO=$'\e[22;97;44m' C_ICON=$'\e[1;96m' C_BOX=$'\e[2m'
-        C_WBAN=$'\e[22;30;43m' C_WICON=$'\e[1;30m'
-    fi
-else
-    C_TITLE='' C_HDR='' C_SEL='' C_BAD='' C_ERR='' C_NICK='' C_KEY='' C_WARN='' C_DIM='' C_OFF='' C_INFO='' C_ICON='' C_BOX='' C_WBAN='' C_WICON=''
+    TUI_COLORS=8 TUI_OFF=$'\e[0m' TUI_MARK=$'\e[7m' TUI_BOX=$'\e[2m'
+    if [[ ${TERM-} == *256color* || -n ${COLORTERM-} ]]; then TUI_COLORS=256 TUI_BOX=$'\e[38;5;240m'; fi
 fi
-# C_CUT: the … where text is cut off, in reverse video as a terminal's other cut marks are (readline's and nano's
-# < and >, which say the text scrolls; nothing here scrolls, so it is …, its full text in the note field or the details)
-C_CUT=''
-[[ -z $C_OFF ]] || C_CUT=$'\e[7m'
 
-# clip TEXT COLS: TEXT cut to at most COLS columns, never in the middle of a character, into CLIPPED, and the columns
-# that takes into W; disp_width TEXT: the columns all of TEXT takes, into W. A character is two columns when it is East
-# Asian wide or an emoji, else one: no wcwidth in a shell, but the code point's range is close enough for padding and
-# cutting. In a single-byte locale every byte is one column, as it should be.
-clip() {
+# tui_size: the terminal's size into TUI_ROWS and TUI_COLS (24 by 80 when it cannot be read), and the inside of a box as
+# wide as the screen into TUI_IW.
+TUI_ROWS=24 TUI_COLS=80 TUI_IW=78
+tui_size() {
+    local s
+    s=$(stty size 2>/dev/null) || s=''
+    if [[ $s =~ ^([0-9]+)\ ([0-9]+)$ ]] && ((BASH_REMATCH[1] > 0 && BASH_REMATCH[2] > 0)); then
+        TUI_ROWS=${BASH_REMATCH[1]} TUI_COLS=${BASH_REMATCH[2]}
+    else
+        TUI_ROWS=24 TUI_COLS=80
+    fi
+    TUI_IW=$((TUI_COLS > 2 ? TUI_COLS - 2 : 1))
+}
+
+# tui_on: the terminal to the interface: the alternate screen, no cursor, no autowrap, keys not echoed; a change of size
+# sets TUI_RESIZED, for tui_read_key. tui_off puts it all back, and may be called again, as from an EXIT trap.
+TUI_STTY='' TUI_ACTIVE=0 TUI_RESIZED=0
+tui_on() {
+    TUI_DRAWN=() TUI_DRAWN_N=0 TUI_DRAWN_COLS=0 TUI_DRAWN_ROWS=0
+    TUI_STTY=$(stty -g)
+    stty -echo
+    trap 'TUI_RESIZED=1' WINCH
+    printf '\e[?1049h\e[?25l\e[?7l'
+    TUI_ACTIVE=1
+}
+tui_off() {
+    ((TUI_ACTIVE)) || return 0
+    printf '\e[?7h\e[?25h\e[?1049l'
+    [[ -z $TUI_STTY ]] || stty "$TUI_STTY"
+    trap - WINCH
+    TUI_ACTIVE=0
+}
+
+# tui_clip TEXT COLS: TEXT cut to at most COLS columns, never in the middle of a character, into TUI_CLIPPED, and the
+# columns that takes into TUI_W; tui_width TEXT: the columns all of TEXT takes, into TUI_W. A character is two columns
+# when it is East Asian wide or an emoji, else one: no wcwidth in a shell, but the code point's range is close enough
+# for padding and cutting. In a single-byte locale every byte is one column, as it should be.
+tui_clip() {
     local s=$1 max=$2
     local chars=${#s}
     local i v b1 b2 b3 len cp cw used=0
     local LC_ALL=C
     if ((${#s} == chars)); then
-        if ((chars > max)); then CLIPPED=${s:0:max} W=$max; else CLIPPED=$s W=$chars; fi
+        if ((chars > max)); then TUI_CLIPPED=${s:0:max} TUI_W=$max; else TUI_CLIPPED=$s TUI_W=$chars; fi
         return
     fi
-    CLIPPED=''
+    TUI_CLIPPED=''
     for ((i = 0; i < ${#s}; i++)); do
         printf -v v '%d' "'${s:i:1}"
         if ((v < 0x80)); then cw=1 len=1
@@ -2021,29 +1994,252 @@ clip() {
             fi
         fi
         ((used + cw <= max)) || break
-        CLIPPED+=${s:i:len}
+        TUI_CLIPPED+=${s:i:len}
         ((used += cw, i += len - 1))
     done
-    W=$used
+    TUI_W=$used
 }
-disp_width() { clip "$1" 2147483647; }
+tui_width() { tui_clip "$1" 2147483647; }
 
-# clip_mark TEXT COLS [CUT]: as clip, but where TEXT does not fit in COLS (or CUT is 1) it is cut two columns short and
-# ends in …, and CUT is 1. A terminal draws … one column wide or two, so W counts it as one and a box's side after it
-# goes in its column by itself (boxed's CUT); a column to spare is then blank.
-clip_mark() {
-    CUT=${3-0}
-    if ((!CUT)); then
-        disp_width "$1"
-        if ((W <= $2)); then CLIPPED=$1; return; fi
-        CUT=1
+# tui_clip_mark TEXT COLS [CUT]: as tui_clip, but where TEXT does not fit in COLS (or CUT is 1) it is cut two columns
+# short and ends in …, and TUI_CUT is 1. Nothing here scrolls, so the mark is …, not the < and > of a field that does.
+# A terminal draws … one column wide or two, so TUI_W counts it as one and a box's side after it goes in its column by
+# itself (tui_boxed's CUT); a column to spare is then blank. needs: tui_clip
+tui_clip_mark() {
+    TUI_CUT=${3-0}
+    if ((!TUI_CUT)); then
+        tui_width "$1"
+        if ((TUI_W <= $2)); then TUI_CLIPPED=$1; return; fi
+        TUI_CUT=1
     fi
-    clip "$1" $(($2 - 2))
-    CLIPPED+=… W=$((W + 1))
+    tui_clip "$1" $(($2 - 2))
+    TUI_CLIPPED+=… TUI_W=$((TUI_W + 1))
 }
 
-# cut_color TEXT STYLE: TEXT with the … clip_mark ended it in, in C_CUT, STYLE again after it, into CLIPPED.
-cut_color() { CLIPPED=${1%…}${C_CUT}…${C_OFF}$2; }
+# tui_mark_style TEXT STYLE: TEXT, which tui_clip_mark ended in …, with the … in TUI_MARK and STYLE again after it, into
+# TUI_CLIPPED.
+tui_mark_style() { TUI_CLIPPED=${1%…}${TUI_MARK}…${TUI_OFF}$2; }
+
+# tui_wrap TEXT COLS: TEXT in lines of at most COLS columns, broken between words, into TUI_WRAPPED (a word longer than
+# that is cut later, by tui_clip). needs: tui_clip
+tui_wrap() {
+    local word line=''
+    local -a words
+    TUI_WRAPPED=()
+    IFS=' ' read -r -a words <<<"$1"
+    for word in "${words[@]}"; do
+        if [[ -z $line ]]; then line=$word; continue; fi
+        tui_width "$line $word"
+        if ((TUI_W <= $2)); then line+=" $word"; else TUI_WRAPPED+=("$line"); line=$word; fi
+    done
+    [[ -z $line ]] || TUI_WRAPPED+=("$line")
+}
+
+# tui_boxed TEXT W [STYLE [CUT]]: TEXT, W columns of it, between the sides of a box as wide as the screen, padded to its
+# inside (TUI_IW) in STYLE, into TUI_BOXED; with CUT 1 (TEXT ends in tui_clip_mark's …) the right side is put in its
+# column by itself. tui_box_rule LEFT RIGHT: a box's top or bottom, into TUI_BOXED. needs: tui_size
+tui_boxed() {
+    local pad=$((TUI_IW - $2)) side=''
+    ((pad > 0)) || pad=0
+    printf -v pad '%*s' "$pad" ''
+    ((${4-0} == 0)) || side=$'\e['"$((TUI_IW + 2))G"
+    TUI_BOXED="${TUI_BOX}│${TUI_OFF}${3-}$1${3-}${pad}${TUI_OFF}${side}${TUI_BOX}│${TUI_OFF}"
+}
+tui_box_rule() {
+    local rule
+    printf -v rule '%*s' "$TUI_IW" ''
+    TUI_BOXED="${TUI_BOX}$1${rule// /─}$2${TUI_OFF}"
+}
+
+# tui_banner STYLE ICON_STYLE ICON LINE...: a box across the screen in STYLE, the LINEs in it, ICON (in the first) in
+# ICON_STYLE, onto TUI_FRAME. needs: tui_size, tui_clip
+tui_banner() {
+    local style=$1 istyle=$2 icon=$3 i line pad rule
+    shift 3
+    printf -v rule '%*s' "$TUI_IW" ''
+    TUI_FRAME+=("${style}┌${rule// /─}┐${TUI_OFF}")
+    for ((i = 1; i <= $#; i++)); do
+        tui_clip "${!i}" "$TUI_IW"; line=$TUI_CLIPPED
+        pad=$((TUI_IW - TUI_W)); ((pad > 0)) || pad=0
+        printf -v pad '%*s' "$pad" ''
+        ((i > 1)) || line=${line/"$icon"/${istyle}${icon}${style}}
+        TUI_FRAME+=("${style}│${line}${pad}│${TUI_OFF}")
+    done
+    TUI_FRAME+=("${style}└${rule// /─}┘${TUI_OFF}")
+}
+
+# TUI_FRAME: the lines of the frame the program builds, top to bottom; TUI_DRAWN: those last put on the screen, with its
+# size. tui_paint writes only the lines that differ, each cleared first and then written from its start (not cleared
+# after: with autowrap off, a line as wide as the screen leaves the cursor on its last column, which that would erase),
+# in one synchronized output block (DECSET 2026) where the terminal knows it: the screen changes at once instead of line
+# by line, so no tearing or flicker. Setting TUI_DRAWN_N to 0 writes every line again (after a field or a question
+# wrote over the screen). needs: tui_on, tui_size
+TUI_FRAME=() TUI_DRAWN=() TUI_DRAWN_N=0 TUI_DRAWN_COLS=0 TUI_DRAWN_ROWS=0
+tui_paint() {
+    local i full=0
+    ((TUI_DRAWN_COLS == TUI_COLS && TUI_DRAWN_ROWS == TUI_ROWS)) || full=1
+    printf '\e[?2026h'
+    ((full)) && printf '\e[2J'
+    for ((i = 0; i < ${#TUI_FRAME[@]}; i++)); do
+        if ((full || i >= TUI_DRAWN_N)) || [[ ${TUI_FRAME[i]-} != "${TUI_DRAWN[i]-}" ]]; then
+            printf '\e[%d;1H\e[K%s' $((i + 1)) "${TUI_FRAME[i]-}"
+        fi
+    done
+    printf '\e[?2026l'
+    TUI_DRAWN=("${TUI_FRAME[@]}")
+    TUI_DRAWN_N=${#TUI_FRAME[@]} TUI_DRAWN_COLS=$TUI_COLS TUI_DRAWN_ROWS=$TUI_ROWS
+}
+
+# tui_read_key: the next key, into TUI_KEY: up down left right home end pgup pgdn enter esc other, eof, or cancel once
+# TUI_CANCEL is 1 (tui_menu sets it on Ctrl-C). k and j are up and down. bash runs a trap only once read returns, so
+# read waits a little at a time, and in between calls TUI_REDRAW (the program's function that draws a frame), when set,
+# after the terminal changed size.
+TUI_CANCEL=0 TUI_REDRAW=''
+tui_read_key() {
+    local c c1 rest c2
+    TUI_KEY=other
+    while :; do
+        IFS= read -rsn1 -t 0.3 c && break
+        (($? > 128)) || { TUI_KEY=eof; return; }
+        if ((TUI_CANCEL)); then TUI_KEY=cancel; return; fi
+        if ((TUI_RESIZED)); then TUI_RESIZED=0; [[ -z $TUI_REDRAW ]] || "$TUI_REDRAW"; fi
+    done
+    case $c in
+        $'\e')
+            if IFS= read -rsn1 -t 0.05 c1; then
+                if [[ $c1 == '[' || $c1 == O ]]; then
+                    rest=''
+                    while IFS= read -rsn1 -t 0.05 c2; do
+                        rest+=$c2
+                        [[ $c2 =~ [A-Za-z~] ]] && break
+                    done
+                    case $rest in
+                        A) TUI_KEY=up ;; B) TUI_KEY=down ;; C) TUI_KEY=right ;; D) TUI_KEY=left ;;
+                        H | 1~ | 7~) TUI_KEY=home ;; F | 4~ | 8~) TUI_KEY=end ;; 5~) TUI_KEY=pgup ;; 6~) TUI_KEY=pgdn ;;
+                    esac
+                fi
+            else
+                TUI_KEY=esc
+            fi
+            ;;
+        '' | $'\r') TUI_KEY=enter ;;
+        k) TUI_KEY=up ;;
+        j) TUI_KEY=down ;;
+    esac
+}
+
+# tui_field PROMPT VALUE: a line at the bottom of the screen, VALUE filled in, edited with readline; the result into
+# TUI_EDITED. Status 1 when it was left with Esc, Ctrl-C or Ctrl-D. The program's INT trap is put back after it.
+# needs: tui_on, tui_size, tui_paint
+tui_field() {
+    local v rc int cancel=0
+    int=$(trap -p INT)
+    printf '\e[%d;1H\e[K\e[?25h\e[?7h' "$TUI_ROWS"
+    stty "$TUI_STTY"
+    trap 'cancel=1' INT
+    # In a subshell, which Ctrl-C ends at once (a trapped SIGINT would only restart readline's line). It draws on the
+    # terminal and hands the line back on fd 3. Esc gets a binding of its own: readline makes it a prefix key, so on its
+    # own it would wait for another key; exiting the subshell ends the line at once, as Ctrl-C does.
+    v=$( (bind 'set keyseq-timeout 200' 2>/dev/null
+           bind -x '"\e": "exit 1"' 2>/dev/null
+           IFS= read -r -e -i "$2" -p "$1" v && printf '%s' "$v" >&3) 3>&1 >/dev/tty)
+    rc=$?
+    if [[ -n $int ]]; then eval "$int"; else trap - INT; fi
+    stty -echo
+    printf '\e[?7l\e[?25l'
+    TUI_DRAWN_N=0
+    ((rc == 0 && !cancel)) || return 1
+    TUI_EDITED=$v
+}
+
+# tui_ask_yes PROMPT: PROMPT on the bottom line, then one key; status 0 for y or Y. needs: tui_size, tui_paint
+tui_ask_yes() {
+    local c
+    printf '\e[%d;1H\e[K\e[1m%s\e[0m' "$TUI_ROWS" "$1"
+    IFS= read -rsn1 c
+    TUI_DRAWN_N=0
+    [[ $c == y || $c == Y ]]
+}
+
+# tui_menu QUESTION OPTION...: on the lines where the cursor is (not the alternate screen), QUESTION and the options
+# under it, the chosen one in TUI_SEL; Up and Down (or k and j) choose, Enter takes it, Esc or Ctrl-C (which does not
+# stop the program here: its trap only sets TUI_CANCEL, which tui_read_key sees) cancels. What was chosen, in
+# TUI_ANSWER, or that nothing was, then replaces the options. The one chosen at first is TUI_MENU_CUR's (then 0 again).
+# The index into TUI_CHOICE; status 1 when cancelled. tui_menu_restore puts the terminal and the program's INT trap
+# back, and may be called again, as from an EXIT trap. needs: tui_size, tui_clip, tui_read_key
+TUI_MENU_STTY='' TUI_MENU_INT='' TUI_MENU_CUR=0
+tui_menu() {
+    local q=$1 n i cur=$TUI_MENU_CUR line
+    shift
+    local -a opts=("$@")
+    n=${#opts[@]}
+    tui_size
+    TUI_MENU_STTY=$(stty -g) TUI_MENU_INT=$(trap -p INT) TUI_CANCEL=0 TUI_MENU_CUR=0
+    stty -echo
+    trap 'TUI_CANCEL=1' INT
+    printf '\e[?25l'
+    tui_clip "$q" "$TUI_COLS"; printf '%s\n' "$TUI_CLIPPED"
+    while :; do
+        for ((i = 0; i < n; i++)); do
+            tui_clip "${opts[i]}" $((TUI_COLS - 2))
+            if ((i == cur)); then line="${TUI_SEL}» $TUI_CLIPPED${TUI_OFF}"; else line="  $TUI_CLIPPED"; fi
+            printf '\r\e[K%s\n' "$line"
+        done
+        tui_read_key
+        case $TUI_KEY in
+            up) ((cur = (cur + n - 1) % n)) ;;
+            down) ((cur = (cur + 1) % n)) ;;
+            enter | esc | cancel | eof) break ;;
+        esac
+        printf '\e[%dA' "$n"
+    done
+    # the question and the answer, in place of the options
+    printf '\e[%dA\r\e[J' $((n + 1))
+    if [[ $TUI_KEY == enter ]]; then line=${opts[cur]}; else line='(cancelled)'; fi
+    tui_width "$q $line"
+    if ((TUI_W <= TUI_COLS)); then
+        printf '%s %s%s%s\n' "$q" "$TUI_ANSWER" "$line" "$TUI_OFF"
+    else
+        tui_clip "$q" "$TUI_COLS"; printf '%s\n' "$TUI_CLIPPED"
+        tui_clip "  $line" "$TUI_COLS"; printf '%s%s%s\n' "$TUI_ANSWER" "$TUI_CLIPPED" "$TUI_OFF"
+    fi
+    tui_menu_restore
+    TUI_CHOICE=$cur
+    [[ $TUI_KEY == enter ]]
+}
+tui_menu_restore() {
+    [[ -n $TUI_MENU_STTY ]] || return 0
+    printf '\e[?25h'
+    stty "$TUI_MENU_STTY"
+    if [[ -n $TUI_MENU_INT ]]; then eval "$TUI_MENU_INT"; else trap - INT; fi
+    TUI_MENU_STTY='' TUI_MENU_INT='' TUI_CANCEL=0
+}
+# <<< tui --------------------------------------------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The editor.
+
+SELS=() sel=0 top=0 banner_n=0 list_h=1 iw=78 lw=77 msg='' dirty=0 rows=24 cols=80
+
+# The editor's styles, by the colors the terminal has (TUI_COLORS); none with NO_COLOR.
+case $TUI_COLORS in
+    256)
+        C_TITLE=$'\e[1;38;5;81m\e[48;5;236m' C_HDR=$'\e[1;38;5;75m' C_SEL=$'\e[48;5;25m\e[1;38;5;231m'
+        C_BAD=$'\e[38;5;203m' C_ERR=$'\e[1;38;5;203m' C_NICK=$'\e[38;5;114m' C_KEY=$'\e[1;38;5;222m'
+        C_WARN=$'\e[1;38;5;214m' C_DIM=$'\e[2m' C_INFO=$'\e[22;38;5;255;48;5;24m' C_ICON=$'\e[1;38;5;153m'
+        C_WBAN=$'\e[22;38;5;16;48;5;220m' C_WICON=$'\e[1;38;5;16m'
+        ;;
+    8)
+        C_TITLE=$'\e[1;36m' C_HDR=$'\e[1;34m' C_SEL=$'\e[44m\e[1;97m' C_BAD=$'\e[31m'
+        C_ERR=$'\e[1;31m' C_NICK=$'\e[32m' C_KEY=$'\e[1;33m' C_WARN=$'\e[1;33m' C_DIM=$'\e[2m'
+        C_INFO=$'\e[22;97;44m' C_ICON=$'\e[1;96m' C_WBAN=$'\e[22;30;43m' C_WICON=$'\e[1;30m'
+        ;;
+    *)
+        C_TITLE='' C_HDR='' C_SEL='' C_BAD='' C_ERR='' C_NICK='' C_KEY='' C_WARN='' C_DIM='' C_INFO='' C_ICON=''
+        C_WBAN='' C_WICON=''
+        ;;
+esac
+TUI_SEL=$C_SEL TUI_ANSWER=$C_NICK
 
 # LN_ROW and LN_PART: the list's lines, top to bottom: each row's own (part 0) and, with two-line rows, a key or
 # subkey's nickname and note under it (part 2), when it has either. LN_OF: each row's own line. Made again when the
@@ -2071,7 +2267,7 @@ build_lines() {
 declare -A R_CACHE=() R_CW=() R_CUT=()
 
 # row_line I [PART]: row I (PART as for row_text) as one line cut to the list's width (lw: the inside of its box, but
-# for a space on the left), its columns into ROW_W, into LINE; ROW_CUT 1 when it was cut (clip_mark).
+# for a space on the left), its columns into ROW_W, into LINE; ROW_CUT 1 when it was cut (tui_clip_mark).
 row_line() {
     local key="$1,${2-},$lw"
     if [[ -n ${R_CACHE[$key]+x} ]]; then
@@ -2079,8 +2275,8 @@ row_line() {
         return
     fi
     row_text "$1" "${2-}"
-    clip_mark "$LINE" "$lw"
-    LINE=$CLIPPED ROW_W=$W ROW_CUT=$CUT
+    tui_clip_mark "$LINE" "$lw"
+    LINE=$TUI_CLIPPED ROW_W=$TUI_W ROW_CUT=$TUI_CUT
     R_CACHE[$key]=$LINE R_CW[$key]=$ROW_W R_CUT[$key]=$ROW_CUT
 }
 
@@ -2094,126 +2290,32 @@ note_lines() {
     NOTE_H=1
     for n in ${T_NOTE[@]+"${T_NOTE[@]}"}; do
         ((NOTE_H < 3)) || break
-        disp_width " note: $n"
-        ((W > iw)) || continue
-        wrap_words "note: ${n//[[:cntrl:]]/?}" $((iw - 1))
-        ((${#WRAPPED[@]} <= NOTE_H)) || NOTE_H=${#WRAPPED[@]}
+        tui_width " note: $n"
+        ((TUI_W > iw)) || continue
+        tui_wrap "note: ${n//[[:cntrl:]]/?}" $((iw - 1))
+        ((${#TUI_WRAPPED[@]} <= NOTE_H)) || NOTE_H=${#TUI_WRAPPED[@]}
     done
     ((NOTE_H <= 3)) || NOTE_H=3
     note_h_for=$iw
-}
-
-screen_on() {
-    DRAWN=() drawn_n=0 drawn_cols=0 drawn_rows=0
-    saved_stty=$(stty -g)
-    stty -echo
-    printf '\e[?1049h\e[?25l\e[?7l'
-    on_screen=1
-}
-screen_off() {
-    ((on_screen)) || return 0
-    printf '\e[?7h\e[?25h\e[?1049l'
-    [[ -z $saved_stty ]] || stty "$saved_stty"
-    on_screen=0
-}
-
-term_size() {
-    local s
-    s=$(stty size 2>/dev/null) || s=''
-    if [[ $s =~ ^([0-9]+)\ ([0-9]+)$ ]] && ((BASH_REMATCH[1] > 0 && BASH_REMATCH[2] > 0)); then
-        rows=${BASH_REMATCH[1]} cols=${BASH_REMATCH[2]}
-    else
-        rows=24 cols=80
-    fi
-}
-
-# FRAME: the lines of the current frame, built by draw; DRAWN: those last put on the screen, with their size. paint
-# writes only the lines that differ, each cleared first and then written from its start (not cleared after: with
-# autowrap off, a line as wide as the screen leaves the cursor on its last column, which that would erase), in one
-# synchronized output block (DECSET 2026) where the terminal knows it: the screen changes at once instead of line by
-# line, so no tearing or flicker. An empty FRAME line is a blank line of the list.
-FRAME=() DRAWN=() drawn_n=0 drawn_cols=0 drawn_rows=0
-
-paint() {
-    local i full=0
-    ((drawn_cols == cols && drawn_rows == rows)) || full=1
-    printf '\e[?2026h'
-    ((full)) && printf '\e[2J'
-    for ((i = 0; i < ${#FRAME[@]}; i++)); do
-        if ((full || i >= drawn_n)) || [[ ${FRAME[i]-} != "${DRAWN[i]-}" ]]; then
-            printf '\e[%d;1H\e[K%s' $((i + 1)) "${FRAME[i]-}"
-        fi
-    done
-    printf '\e[?2026l'
-    DRAWN=("${FRAME[@]}")
-    drawn_n=${#FRAME[@]} drawn_cols=$cols drawn_rows=$rows
-}
-
-# banner_box STYLE ICON_STYLE ICON LINE...: a box across the screen in STYLE, the LINEs in it, ICON (in the first) in
-# ICON_STYLE, onto FRAME.
-banner_box() {
-    local style=$1 istyle=$2 icon=$3 i line pad rule
-    shift 3
-    printf -v rule '%*s' "$iw" ''
-    FRAME+=("${style}┌${rule// /─}┐${C_OFF}")
-    for ((i = 1; i <= $#; i++)); do
-        clip "${!i}" "$iw"; line=$CLIPPED
-        pad=$((iw - W)); ((pad > 0)) || pad=0
-        printf -v pad '%*s' "$pad" ''
-        ((i > 1)) || line=${line/"$icon"/${istyle}${icon}${style}}
-        FRAME+=("${style}│${line}${pad}│${C_OFF}")
-    done
-    FRAME+=("${style}└${rule// /─}┘${C_OFF}")
-}
-
-# wrap_words TEXT COLS: TEXT in lines of at most COLS columns, broken between words, into WRAPPED (a word longer than
-# that is cut later, by clip).
-wrap_words() {
-    local word line=''
-    local -a words
-    WRAPPED=()
-    IFS=' ' read -r -a words <<<"$1"
-    for word in "${words[@]}"; do
-        if [[ -z $line ]]; then line=$word; continue; fi
-        disp_width "$line $word"
-        if ((W <= $2)); then line+=" $word"; else WRAPPED+=("$line"); line=$word; fi
-    done
-    [[ -z $line ]] || WRAPPED+=("$line")
-}
-
-# boxed TEXT W [STYLE [CUT]]: TEXT, W columns of it, between the sides of a box as wide as the screen, padded to its
-# inside (iw) in STYLE, into BOXED; with CUT 1 (TEXT ends in clip_mark's …) the right side is put in its column by
-# itself. box_rule LEFT RIGHT: a box's top or bottom, into BOXED.
-boxed() {
-    local pad=$((iw - $2)) side=''
-    ((pad > 0)) || pad=0
-    printf -v pad '%*s' "$pad" ''
-    ((${4-0} == 0)) || side=$'\e['"$((iw + 2))G"
-    BOXED="${C_BOX}│${C_OFF}${3-}$1${3-}${pad}${C_OFF}${side}${C_BOX}│${C_OFF}"
-}
-box_rule() {
-    local rule
-    printf -v rule '%*s' "$iw" ''
-    BOXED="${C_BOX}$1${rule// /─}$2${C_OFF}"
 }
 
 draw() {
     local listh i j cur curl curend two line pad id prim base nick restore mark lstart lnote rule ROW_W ROW_CUT tcut
     local part
     local -a banner warnb parts foot keys colh
-    term_size
-    iw=$((cols > 2 ? cols - 2 : 1)) lw=$((cols > 3 ? cols - 3 : 1))
+    tui_size
+    rows=$TUI_ROWS cols=$TUI_COLS iw=$TUI_IW lw=$((TUI_COLS > 3 ? TUI_COLS - 3 : 1))
     # the banner at the top, in a box, as long as the terminal has room for it and a few keys: which gpgnick is
     # running, where it is, and which one is here, each on the line before as long as it fits there, else on a line of
     # its own (where it is, when not even that fits, left out)
     banner=()
     if [[ -n $HERE_RUN ]] && ((rows >= 16)); then
         line=" ℹ  $HERE_RUN" parts=("$HERE_WHERE," "$HERE_NOT")
-        disp_width "    ${parts[0]}"
-        ((W <= iw)) || line+=, parts=("$HERE_NOT")
+        tui_width "    ${parts[0]}"
+        ((TUI_W <= iw)) || line+=, parts=("$HERE_NOT")
         for part in "${parts[@]}"; do
-            disp_width "$line $part"
-            if ((W <= iw)); then line+=" $part"; else banner+=("$line"); line="    $part"; fi
+            tui_width "$line $part"
+            if ((TUI_W <= iw)); then line+=" $part"; else banner+=("$line"); line="    $part"; fi
         done
         banner+=("$line")
     fi
@@ -2221,10 +2323,10 @@ draw() {
     # wrapped to the box
     warnb=()
     if [[ $SIG != good ]] && ((rows >= 12)); then
-        wrap_words "$store cannot be trusted: $SIG. gpg is given no nickname from it until it is signed again: check \
+        tui_wrap "$store cannot be trusted: $SIG. gpg is given no nickname from it until it is signed again: check \
 what is in it, then gpgnick key signs it." $((iw - 4))
-        for ((i = 0; i < ${#WRAPPED[@]}; i++)); do
-            if ((i)); then warnb+=("    ${WRAPPED[i]}"); else warnb+=(" ⚠  ${WRAPPED[i]}"); fi
+        for ((i = 0; i < ${#TUI_WRAPPED[@]}; i++)); do
+            if ((i)); then warnb+=("    ${TUI_WRAPPED[i]}"); else warnb+=(" ⚠  ${TUI_WRAPPED[i]}"); fi
         done
     fi
     banner_n=0
@@ -2235,53 +2337,53 @@ what is in it, then gpgnick key signs it." $((iw - 4))
     cur=${SELS[sel]}
     row_id "$cur"; id=$ID
     prim=${R_PRIM[cur]}
-    box_rule ┌ ┐; foot=("$BOXED")
+    tui_box_rule ┌ ┐; foot=("$TUI_BOXED")
     line=" $id  ${UID1[$prim]-}"
-    disp_width "$line"
-    if ((W > iw)); then
-        clip_mark " $id" "$iw"; ((CUT == 0)) || cut_color "$CLIPPED" "$C_DIM"
-        boxed "$CLIPPED" "$W" "$C_DIM" "$CUT"; foot+=("$BOXED")
+    tui_width "$line"
+    if ((TUI_W > iw)); then
+        tui_clip_mark " $id" "$iw"; ((TUI_CUT == 0)) || tui_mark_style "$TUI_CLIPPED" "$C_DIM"
+        tui_boxed "$TUI_CLIPPED" "$TUI_W" "$C_DIM" "$TUI_CUT"; foot+=("$TUI_BOXED")
         line=" ${UID1[$prim]-}"
     fi
-    clip_mark "$line" "$iw"; ((CUT == 0)) || cut_color "$CLIPPED" "$C_DIM"
-    boxed "$CLIPPED" "$W" "$C_DIM" "$CUT"; foot+=("$BOXED")
+    tui_clip_mark "$line" "$iw"; ((TUI_CUT == 0)) || tui_mark_style "$TUI_CLIPPED" "$C_DIM"
+    tui_boxed "$TUI_CLIPPED" "$TUI_W" "$C_DIM" "$TUI_CUT"; foot+=("$TUI_BOXED")
     if [[ -n $msg ]]; then
-        wrap_words "$msg" $((iw - 1))
-        for ((i = 0; i < ${#WRAPPED[@]} - 1; i++)); do
-            clip " ${WRAPPED[i]}" "$iw"; boxed "$CLIPPED" "$W" "$C_ERR"; foot+=("$BOXED")
+        tui_wrap "$msg" $((iw - 1))
+        for ((i = 0; i < ${#TUI_WRAPPED[@]} - 1; i++)); do
+            tui_clip " ${TUI_WRAPPED[i]}" "$iw"; tui_boxed "$TUI_CLIPPED" "$TUI_W" "$C_ERR"; foot+=("$TUI_BOXED")
         done
-        clip " ${WRAPPED[i]-}" "$iw"; boxed "$CLIPPED" "$W" "$C_ERR"
+        tui_clip " ${TUI_WRAPPED[i]-}" "$iw"; tui_boxed "$TUI_CLIPPED" "$TUI_W" "$C_ERR"
     else
         # the note, wrapped, on the lines note_lines gives it; … where it goes on past them
         note_lines
         line=${T_NOTE[$id]-}
-        wrap_words "note: ${line//[[:cntrl:]]/?}" $((iw - 1))
+        tui_wrap "note: ${line//[[:cntrl:]]/?}" $((iw - 1))
         for ((i = 0; i < NOTE_H; i++)); do
-            line=" ${WRAPPED[i]-}"
-            if ((i < NOTE_H - 1 || ${#WRAPPED[@]} <= NOTE_H)); then clip_mark "$line" "$iw"
-            else line=" ${WRAPPED[*]:i}"; clip_mark "$line" "$iw" 1    # the last line filled with what follows, cut
+            line=" ${TUI_WRAPPED[i]-}"
+            if ((i < NOTE_H - 1 || ${#TUI_WRAPPED[@]} <= NOTE_H)); then tui_clip_mark "$line" "$iw"
+            else line=" ${TUI_WRAPPED[*]:i}"; tui_clip_mark "$line" "$iw" 1    # filled with what follows, cut
             fi
-            line=$CLIPPED
-            ((CUT == 0)) || { cut_color "$line" ''; line=$CLIPPED; }
+            line=$TUI_CLIPPED
+            ((TUI_CUT == 0)) || { tui_mark_style "$line" ''; line=$TUI_CLIPPED; }
             lnote=' note:'
-            ((i)) || [[ -z $C_DIM ]] || line=${line/"$lnote"/${C_DIM}${lnote}${C_OFF}}
-            boxed "$line" "$W" '' "$CUT"
-            ((i == NOTE_H - 1)) || foot+=("$BOXED")
+            ((i)) || [[ -z $C_DIM ]] || line=${line/"$lnote"/${C_DIM}${lnote}${TUI_OFF}}
+            tui_boxed "$line" "$TUI_W" '' "$TUI_CUT"
+            ((i == NOTE_H - 1)) || foot+=("$TUI_BOXED")
         done
     fi
-    foot+=("$BOXED")
-    box_rule └ ┘; foot+=("$BOXED")
+    foot+=("$TUI_BOXED")
+    tui_box_rule └ ┘; foot+=("$TUI_BOXED")
     line='  Up/Down move   Left nickname   Right note   Enter save and quit   Esc quit without saving'
     keys=('Up/Down' Left Right Enter Esc)
-    disp_width "$line"
-    if ((W > cols)); then line='  ↑↓ move  ← nick  → note  Enter save  Esc quit' keys=('↑↓' '←' '→' Enter Esc); fi
-    clip "$line" "$cols"; line=$CLIPPED
+    tui_width "$line"
+    if ((TUI_W > cols)); then line='  ↑↓ move  ← nick  → note  Enter save  Esc quit' keys=('↑↓' '←' '→' Enter Esc); fi
+    tui_clip "$line" "$cols"; line=$TUI_CLIPPED
     if [[ -n $C_KEY ]]; then
         for lstart in "${keys[@]}"; do
-            line=${line/"$lstart"/${C_KEY}${lstart}${C_OFF}${C_DIM}}
+            line=${line/"$lstart"/${C_KEY}${lstart}${TUI_OFF}${C_DIM}}
         done
     fi
-    foot+=("${C_DIM}${line}${C_OFF}")
+    foot+=("${C_DIM}${line}${TUI_OFF}")
     # the list, in a box, in what is left: a key's nickname and note on a line of their own when the box is too
     # narrow for them after the rest. The labels over the columns stay at the top of the box, one line or, as for a
     # row, two, as long as the list keeps two lines besides: listh is what is left for the list itself.
@@ -2304,27 +2406,27 @@ what is in it, then gpgnick key signs it." $((iw - 4))
     ((top > 0 && curl - 1 <= top)) && [[ ${R_T[LN_ROW[curl - 1]]} == H ]] && top=$((curl - 1))
     ((curend < top + listh)) || top=$((curend - listh + 1))
     ((curl >= top)) || top=$curl    # with no room for both, the key's own line
-    FRAME=()
-    ((${#warnb[@]} == 0)) || banner_box "$C_WBAN" "$C_WICON" ⚠ "${warnb[@]}"
-    ((${#banner[@]} == 0)) || banner_box "$C_INFO" "$C_ICON" ℹ "${banner[@]}"
+    TUI_FRAME=()
+    ((${#warnb[@]} == 0)) || tui_banner "$C_WBAN" "$C_WICON" ⚠ "${warnb[@]}"
+    ((${#banner[@]} == 0)) || tui_banner "$C_INFO" "$C_ICON" ℹ "${banner[@]}"
     line="gpgnick  $store"
     mark=''
     ((dirty == 0)) || { mark="  [$dirty unsaved]"; line+=$mark; }
-    clip_mark "$line" "$cols"; line=$CLIPPED tcut=$CUT
-    pad=$((cols - W)); ((pad > 0)) || pad=0
+    tui_clip_mark "$line" "$cols"; line=$TUI_CLIPPED tcut=$TUI_CUT
+    pad=$((cols - TUI_W)); ((pad > 0)) || pad=0
     [[ -z $mark ]] || line=${line/"$mark"/${C_WARN}${mark}${C_TITLE}}
     [[ $SIG == good ]] || line=${line/"$store"/${C_WARN}${store}${C_TITLE}}
-    ((tcut == 0)) || { cut_color "$line" "$C_TITLE"; line=$CLIPPED; }
+    ((tcut == 0)) || { tui_mark_style "$line" "$C_TITLE"; line=$TUI_CLIPPED; }
     printf -v pad '%*s' "$pad" ''
-    FRAME+=("${C_TITLE}${line}${pad}${C_OFF}")
-    box_rule ┌ ┐; FRAME+=("$BOXED")
+    TUI_FRAME+=("${C_TITLE}${line}${pad}${TUI_OFF}")
+    tui_box_rule ┌ ┐; TUI_FRAME+=("$TUI_BOXED")
     for line in ${colh[@]+"${colh[@]}"}; do
-        clip "$line" "$lw"
-        boxed " ${C_DIM}$CLIPPED" $((W + 1)) "$C_DIM"
-        FRAME+=("$BOXED")
+        tui_clip "$line" "$lw"
+        tui_boxed " ${C_DIM}$TUI_CLIPPED" $((TUI_W + 1)) "$C_DIM"
+        TUI_FRAME+=("$TUI_BOXED")
     done
     for ((j = top; j < top + listh; j++)); do
-        if ((j >= nlines)); then boxed '' 0; FRAME+=("$BOXED"); continue; fi
+        if ((j >= nlines)); then tui_boxed '' 0; TUI_FRAME+=("$TUI_BOXED"); continue; fi
         i=${LN_ROW[j]} part=''
         if ((LN_PART[j] == 2)); then part=2; elif ((two)); then part=1; fi
         row_line "$i" "$part"
@@ -2352,81 +2454,13 @@ what is in it, then gpgnick key signs it." $((iw - 4))
                 line=${line/"%$nick"/${C_NICK}%$nick${restore}}
             fi
         fi
-        ((ROW_CUT == 0)) || { cut_color "$line" "$base"; line=$CLIPPED; }
-        boxed " ${base}$line" $((ROW_W + 1)) "$base" "$ROW_CUT"
-        FRAME+=("$BOXED")
+        ((ROW_CUT == 0)) || { tui_mark_style "$line" "$base"; line=$TUI_CLIPPED; }
+        tui_boxed " ${base}$line" $((ROW_W + 1)) "$base" "$ROW_CUT"
+        TUI_FRAME+=("$TUI_BOXED")
     done
-    box_rule └ ┘; FRAME+=("$BOXED")
-    FRAME+=("${foot[@]}")
-    paint
-}
-
-# read_key: the next key, into KEY: up down left right home end pgup pgdn enter esc other, or eof.
-read_key() {
-    local c c1 rest c2
-    KEY=other
-    # bash runs the WINCH trap only once read returns: read waits a little at a time, and draws again in between when
-    # the terminal changed size
-    while :; do
-        IFS= read -rsn1 -t 0.3 c && break
-        (($? > 128)) || { KEY=eof; return; }
-        if ((menu_int)); then KEY=cancel; return; fi
-        if ((resized)); then resized=0; draw; fi
-    done
-    case $c in
-        $'\e')
-            if IFS= read -rsn1 -t 0.05 c1; then
-                if [[ $c1 == '[' || $c1 == O ]]; then
-                    rest=''
-                    while IFS= read -rsn1 -t 0.05 c2; do
-                        rest+=$c2
-                        [[ $c2 =~ [A-Za-z~] ]] && break
-                    done
-                    case $rest in
-                        A) KEY=up ;; B) KEY=down ;; C) KEY=right ;; D) KEY=left ;;
-                        H | 1~ | 7~) KEY=home ;; F | 4~ | 8~) KEY=end ;; 5~) KEY=pgup ;; 6~) KEY=pgdn ;;
-                    esac
-                fi
-            else
-                KEY=esc
-            fi
-            ;;
-        '' | $'\r') KEY=enter ;;
-        k) KEY=up ;;
-        j) KEY=down ;;
-    esac
-}
-
-# edit_field PROMPT VALUE: a line at the bottom, VALUE filled in, edited with readline; the result into EDITED.
-# Status 1 when it was left with Esc, Ctrl-C or Ctrl-D.
-edit_field() {
-    local v rc
-    edit_cancel=0
-    printf '\e[%d;1H\e[K\e[?25h\e[?7h' "$rows"
-    stty "$saved_stty"
-    trap 'edit_cancel=1' INT
-    # In a subshell, which Ctrl-C ends at once (a trapped SIGINT would only restart readline's line). It draws on the
-    # terminal and hands the line back on fd 3. Esc gets a binding of its own: readline makes it a prefix key, so on
-    # its own it would wait for another key; exiting the subshell ends the line at once, as Ctrl-C does.
-    v=$( (bind 'set keyseq-timeout 200' 2>/dev/null
-           bind -x '"\e": "exit 1"' 2>/dev/null
-           IFS= read -r -e -i "$2" -p "$1" v && printf '%s' "$v" >&3) 3>&1 >/dev/tty)
-    rc=$?
-    trap 'screen_off; exit 130' INT
-    stty -echo
-    printf '\e[?7l\e[?25l'
-    drawn_n=0
-    ((rc == 0 && !edit_cancel)) || return 1
-    EDITED=$v
-}
-
-# ask_yes PROMPT: one key; status 0 for y or Y.
-ask_yes() {
-    local c
-    printf '\e[%d;1H\e[K\e[1m%s\e[0m' "$rows" "$1"
-    IFS= read -rsn1 c
-    drawn_n=0
-    [[ $c == y || $c == Y ]]
+    tui_box_rule └ ┘; TUI_FRAME+=("$TUI_BOXED")
+    TUI_FRAME+=("${foot[@]}")
+    tui_paint
 }
 
 move() {
@@ -2446,15 +2480,15 @@ cmd_edit() {
     done
     ((${#SELS[@]})) || die "no keys in this keyring"
     msg=$UNLOCKED
-    trap 'screen_off; exit 130' INT TERM HUP
-    trap 'resized=1' WINCH
-    screen_on
+    trap 'tui_off; exit 130' INT TERM HUP
+    TUI_REDRAW=draw
+    tui_on
     while :; do
         draw
-        read_key
+        tui_read_key
         msg=''
         page=$(((list_h - 2) / (lines_for + 1) > 1 ? (list_h - 2) / (lines_for + 1) : 1))
-        case $KEY in
+        case $TUI_KEY in
             up) move $((sel - 1)) ;;
             down) move $((sel + 1)) ;;
             pgup) move $((sel - page)) ;;
@@ -2463,16 +2497,16 @@ cmd_edit() {
             end) move $((${#SELS[@]} - 1)) ;;
             left | right)
                 row_id "${SELS[sel]}"; id=$ID
-                if [[ $KEY == right ]]; then
-                    if edit_field "Note for ${R_KEYID[SELS[sel]]}: " "${T_NOTE[$id]-}" &&
-                        [[ ${EDITED//[[:cntrl:]]/} != "${T_NOTE[$id]-}" ]]; then
-                        set_note "$id" "$EDITED"; dirty=$((dirty + 1)); R_CACHE=() R_CW=() R_CUT=() lines_for='' note_h_for=''
+                if [[ $TUI_KEY == right ]]; then
+                    if tui_field "Note for ${R_KEYID[SELS[sel]]}: " "${T_NOTE[$id]-}" &&
+                        [[ ${TUI_EDITED//[[:cntrl:]]/} != "${T_NOTE[$id]-}" ]]; then
+                        set_note "$id" "$TUI_EDITED"; dirty=$((dirty + 1)); R_CACHE=() R_CW=() R_CUT=() lines_for='' note_h_for=''
                     fi
                 else
-                    if edit_field "Nickname for ${R_KEYID[SELS[sel]]}: %" "${T_NICK[$id]-}"; then
-                        trim "$EDITED"; EDITED=${TRIMMED#%}
-                        if [[ $EDITED != "${T_NICK[$id]-}" ]]; then
-                            if set_nick "$id" "$EDITED"; then dirty=$((dirty + 1)); R_CACHE=() R_CW=() R_CUT=() lines_for=; else msg=$ERR; fi
+                    if tui_field "Nickname for ${R_KEYID[SELS[sel]]}: %" "${T_NICK[$id]-}"; then
+                        trim "$TUI_EDITED"; TUI_EDITED=${TRIMMED#%}
+                        if [[ $TUI_EDITED != "${T_NICK[$id]-}" ]]; then
+                            if set_nick "$id" "$TUI_EDITED"; then dirty=$((dirty + 1)); R_CACHE=() R_CW=() R_CUT=() lines_for=; else msg=$ERR; fi
                         fi
                     fi
                 fi
@@ -2481,10 +2515,10 @@ cmd_edit() {
                 if ((dirty == 0)); then break; fi
                 # off the screen while gpg signs: it may ask for the passphrase on this terminal; with no key chosen
                 # for the file yet, choosing one, as gpgnick key does, saves it
-                screen_off
+                tui_off
                 if [[ -z $file_key ]]; then
                     choose_key && return 0
-                    screen_on
+                    tui_on
                     msg="not saved: no key chosen for the file"
                     continue
                 fi
@@ -2492,17 +2526,17 @@ cmd_edit() {
                     tell "saved $store"
                     return 0
                 fi
-                screen_on
+                tui_on
                 msg="not saved: $ERR"
                 ;;
             eof) break ;;
             esc)
                 ((dirty == 0)) && break
-                ask_yes "Quit and lose $dirty unsaved change(s)? [y/N] " && break
+                tui_ask_yes "Quit and lose $dirty unsaved change(s)? [y/N] " && break
                 ;;
         esac
     done
-    screen_off
+    tui_off
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -2550,7 +2584,7 @@ manager() {
     local cmd=${1-edit}
     here_note
     (($# == 0)) || shift
-    trap 'unlock; screen_off; menu_restore; temp_home_gone; merge_tmp_gone' EXIT
+    trap 'unlock; tui_off; tui_menu_restore; temp_home_gone; merge_tmp_gone' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
