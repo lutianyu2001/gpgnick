@@ -2258,7 +2258,9 @@ what is in it, then gpgnick key signs it." $((iw - 4))
         wrap_words "note: ${line//[[:cntrl:]]/?}" $((iw - 1))
         for ((i = 0; i < NOTE_H; i++)); do
             line=" ${WRAPPED[i]-}"
-            if ((i < NOTE_H - 1 || ${#WRAPPED[@]} <= NOTE_H)); then clip_mark "$line" "$iw"; else clip_mark "$line" "$iw" 1; fi
+            if ((i < NOTE_H - 1 || ${#WRAPPED[@]} <= NOTE_H)); then clip_mark "$line" "$iw"
+            else line=" ${WRAPPED[*]:i}"; clip_mark "$line" "$iw" 1    # the last line filled with what follows, cut
+            fi
             line=$CLIPPED
             ((CUT == 0)) || { cut_color "$line" ''; line=$CLIPPED; }
             lnote=' note:'
